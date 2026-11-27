@@ -1,8 +1,9 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import procyde from './src/procyde/plugin.mjs'
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [procyde(), react()],
   server: {
     port: 3000,
     proxy: {
