@@ -568,6 +568,30 @@ backend:
     ## @param backend.openSearch.indexPrefix A prefix for OpenSearch indices
     ##
     indexPrefix: ""
+    ## Index management (see "OpenSearch index management" in the README)
+    ## @param backend.openSearch.indices.replicas Replicas of every Shuffle index, applied to existing indices as well
+    ## @param backend.openSearch.indices.shards Shards of newly created indices
+    ## @param backend.openSearch.indices.refreshInterval Refresh interval of every Shuffle index
+    ## @param backend.openSearch.indices.allowSingleCopy Allow replicas 0 (single-node test clusters only: a lost node loses the data)
+    ## @param backend.openSearch.indices.copyRate Documents per second a migration copies, 0 is unthrottled
+    ## @param backend.openSearch.indices.maxWriteBlock Longest write block of a migration before it is rolled back
+    ## @param backend.openSearch.indices.backupRetention How long indices replaced by a migration are kept, 0 deletes them right away
+    ## @param backend.openSearch.indices.retention.executions Delete finished executions older than this (e.g. 365d), empty keeps them
+    ## @param backend.openSearch.indices.retention.notifications Delete notifications older than this, empty keeps them
+    ## @param backend.openSearch.indices.retention.logs Delete log index generations older than this, empty keeps them
+    ##
+    indices:
+      replicas: 1
+      shards: 3
+      refreshInterval: 30s
+      allowSingleCopy: false
+      copyRate: 1000
+      maxWriteBlock: 30s
+      backupRetention: 7d
+      retention:
+        executions: ""
+        notifications: ""
+        logs: ""
 
   ## App configuration
   ##
