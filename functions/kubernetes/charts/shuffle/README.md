@@ -1118,3 +1118,14 @@ The password should be provided with the `SHUFFLE_OPENSEARCH_PASSWORD` env varia
 | `vault.secrets` | A list of VaultSecrets to create                                           | `[]`  |
 
 ### Other Parameters
+
+## Request limits
+
+Some endpoints (login, single action runs and others) are limited per client
+IP address.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SHUFFLE_REQUEST_LIMIT_PER_MINUTE` | built-in (5 for most endpoints) | Raise the limit of every endpoint to at least this many requests per minute and IP; `0` disables the limit |
+| `SHUFFLE_TRUSTED_PROXY_COUNT` | unset | Number of proxies in front of Shuffle; the client address is then taken from `X-Forwarded-For` as seen by the outermost trusted proxy instead of its first, client-controlled entry |
+
