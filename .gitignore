@@ -1,6 +1,5 @@
 *node_modules/
 *build/
-*.lock
 *.swo
 *.swp
 *.swn
@@ -23,10 +22,28 @@ backend/onprem/app_sdk/apps
 *debug*
 !**/RuntimeDebugger.jsx
 
-shuffle-database/batch_metrics_enabled.conf
-shuffle-database/logging_enabled.conf
-shuffle-database/nodes
-shuffle-database/performance_analyzer_enabled.conf
-shuffle-database/rca_enabled.conf
+shuffle-database/*
+!shuffle-database/.gitkeep
 
-#*/package-lock.json
+# Helm
+Chart.lock
+
+# Built go binaries
+shuffle
+
+# Devenv
+.devenv*
+devenv.local.nixw
+devenv.local.yaml
+
+# direnv
+.direnv
+
+# pre-commit
+.pre-commit-config.yaml
+
+functions/onprem/worker/worker
+
+# Built Go binary
+/shuffle
+backend/go-app/shuffle
