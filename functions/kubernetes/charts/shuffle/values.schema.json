@@ -828,6 +828,54 @@
                             "type": "string",
                             "description": "A prefix for OpenSearch indices",
                             "default": ""
+                        },
+                        "indices": {
+                            "type": "object",
+                            "properties": {
+                                "replicas": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "shards": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                },
+                                "refreshInterval": {
+                                    "type": "string"
+                                },
+                                "allowSingleCopy": {
+                                    "type": "boolean"
+                                },
+                                "copyRate": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "maxWriteBlock": {
+                                    "type": "string",
+                                    "pattern": "^[0-9]+(\\.[0-9]+)?(h|m|s|ms)$"
+                                },
+                                "backupRetention": {
+                                    "type": "string",
+                                    "pattern": "^([0-9]+(\\.[0-9]+)?(d|h|m|s|ms))?$|^0$"
+                                },
+                                "retention": {
+                                    "type": "object",
+                                    "properties": {
+                                        "executions": {
+                                            "type": "string",
+                                            "pattern": "^([0-9]+(\\.[0-9]+)?(d|h|m|s|ms))?$|^0$"
+                                        },
+                                        "notifications": {
+                                            "type": "string",
+                                            "pattern": "^([0-9]+(\\.[0-9]+)?(d|h|m|s|ms))?$|^0$"
+                                        },
+                                        "logs": {
+                                            "type": "string",
+                                            "pattern": "^([0-9]+(\\.[0-9]+)?(d|h|m|s|ms))?$|^0$"
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 },
