@@ -3,6 +3,7 @@ package main
 import (
 	uuid "github.com/satori/go.uuid"
 	"github.com/shuffle/shuffle-shared"
+	"github.com/shuffle/shuffle-shared/osindex"
 	singul "github.com/shuffle/singul/pkg"
 
 	//"net/http/pprof"
@@ -6905,6 +6906,12 @@ func initHandlers() {
 
 // Had to move away from mux, which means Method is fucked up right now.
 func main() {
+	// OpenSearch index management from the command line, e.g. in
+	// environments where only this image is available.
+	if len(os.Args) > 1 && os.Args[1] == "osindex" {
+		os.Exit(osindex.Main(os.Args[2:], os.Getenv, os.Stderr))
+	}
+
 	if os.Getenv("DEBUG") == "true" {
 		debug = true
 	}

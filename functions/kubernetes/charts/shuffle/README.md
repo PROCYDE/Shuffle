@@ -455,6 +455,16 @@ The password should be provided with the `SHUFFLE_OPENSEARCH_PASSWORD` env varia
 | `backend.openSearch.certificateFile`                        | The path to a custom OpenSearch certificate file                                                                                                                                                                                   | `""`                                         |
 | `backend.openSearch.skipSSLVerify`                          | Skip SSL verification                                                                                                                                                                                                              | `false`                                      |
 | `backend.openSearch.indexPrefix`                            | A prefix for OpenSearch indices                                                                                                                                                                                                    | `""`                                         |
+| `backend.openSearch.indices.replicas`                       | Replicas of every Shuffle index, applied to existing indices as well                                                                                                                                                               | `1`                                          |
+| `backend.openSearch.indices.shards`                         | Shards of newly created indices                                                                                                                                                                                                    | `3`                                          |
+| `backend.openSearch.indices.refreshInterval`                | Refresh interval of every Shuffle index                                                                                                                                                                                            | `30s`                                        |
+| `backend.openSearch.indices.allowSingleCopy`                | Allow replicas 0 (single-node test clusters only: a lost node loses the data)                                                                                                                                                      | `false`                                      |
+| `backend.openSearch.indices.copyRate`                       | Documents per second a migration copies, 0 is unthrottled                                                                                                                                                                          | `1000`                                       |
+| `backend.openSearch.indices.maxWriteBlock`                  | Longest write block of a migration before it is rolled back                                                                                                                                                                        | `30s`                                        |
+| `backend.openSearch.indices.backupRetention`                | How long indices replaced by a migration are kept, 0 deletes them right away                                                                                                                                                       | `7d`                                         |
+| `backend.openSearch.indices.retention.executions`           | Delete finished executions older than this (e.g. 365d), empty keeps them                                                                                                                                                           | `""`                                         |
+| `backend.openSearch.indices.retention.notifications`        | Delete notifications older than this, empty keeps them                                                                                                                                                                             | `""`                                         |
+| `backend.openSearch.indices.retention.logs`                 | Delete log index generations older than this, empty keeps them                                                                                                                                                                     | `""`                                         |
 | `backend.apps.downloadLocation`                             | The location to a git repository from which default appps are downloaded on startup.                                                                                                                                               | `https://github.com/shuffle/python-apps`     |
 | `backend.apps.downloadBranch`                               | The branch from which apps should be downloaded on startup.                                                                                                                                                                        | `master`                                     |
 | `backend.apps.forceUpdate`                                  | Force an update of apps on startup.                                                                                                                                                                                                | `false`                                      |
@@ -1129,3 +1139,186 @@ IP address.
 | `SHUFFLE_REQUEST_LIMIT_PER_MINUTE` | built-in (5 for most endpoints) | Raise the limit of every endpoint to at least this many requests per minute and IP; `0` disables the limit |
 | `SHUFFLE_TRUSTED_PROXY_COUNT` | unset | Number of proxies in front of Shuffle; the client address is then taken from `X-Forwarded-For` as seen by the outermost trusted proxy instead of its first, client-controlled entry |
 
+## OpenSearch index management
+
+The backend creates and maintains its OpenSearch indices (see `osindex` in
+shuffle-shared). It needs an index prefix that only this installation uses
+(`backend.openSearch.indexPrefix`): without one the indices have generic
+names (`workflow`, `users`, ...) that may belong to other applications in a
+shared cluster, so index management stays off unless
+`SHUFFLE_OPENSEARCH_INDEX_MANAGEMENT` is set explicitly.
+
+On startup one backend replica (a lock in the state index
+`<prefix>_shuffle_index_state` coordinates them) brings every index into
+shape:
+
+- Indices of earlier versions are **adopted in place**: they get a mark
+  (`_meta.created_by: osindex`), the configured replicas and refresh
+  interval, the mappings Shuffle sorts on, and lose the rollover alias of an
+  earlier rollover policy. Nothing is copied.
+- Only layouts that cannot work are **migrated** into a new index behind the
+  same alias: a keyed index (read and written by id) with several backing
+  indices (an id deleted in the newest one would reappear from an older
+  one), a concrete index where an alias belongs, or a mapping that cannot be
+  changed in place. The copy is throttled
+  (`SHUFFLE_OPENSEARCH_COPY_RATE`), catches up with writes made meanwhile,
+  and blocks writes only for the final catch-up and check, at most
+  `SHUFFLE_OPENSEARCH_MAX_WRITE_BLOCK`; if that is not enough, it is rolled
+  back and writes go on. The new index is switched to only after all its
+  replicas are active. The old indices are kept write-blocked, with their
+  replicas, for `SHUFFLE_OPENSEARCH_BACKUP_RETENTION`.
+- A failed migration is rolled back and not retried by any replica for 15
+  minutes, doubling up to a day; `osindex migrate` retries right away. An
+  interrupted one (pod killed) is rolled back or finished by the next lock
+  holder.
+
+Every 15 minutes it rolls log indices over, expires old log generations and
+applies replicas and refresh interval to indices Shuffle created on first
+use since.
+
+Configuration: `backend.openSearch.indices` (see the parameter table) or
+these backend environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SHUFFLE_OPENSEARCH_INDEX_PREFIX` | none | Prefix of every Shuffle index; required for index management |
+| `SHUFFLE_OPENSEARCH_INDEX_MANAGEMENT` | `auto` with a prefix, else `off` | `auto`, `dry-run` (only log the plan) or `off` |
+| `SHUFFLE_OPENSEARCH_REPLICAS` | `1` | Replicas of every Shuffle index, applied to existing indices; never lowered automatically |
+| `SHUFFLE_OPENSEARCH_ALLOW_SINGLE_COPY` | `false` | Allow `REPLICAS=0` (single-node test clusters only: a lost node loses the data) |
+| `SHUFFLE_OPENSEARCH_SHARDS` | `3` | Shards of new indices |
+| `SHUFFLE_OPENSEARCH_RESHARD` | `false` | Migrate existing keyed indices to `SHUFFLE_OPENSEARCH_SHARDS` |
+| `SHUFFLE_OPENSEARCH_REFRESH_INTERVAL` | `30s` | Refresh interval of every Shuffle index |
+| `SHUFFLE_OPENSEARCH_COPY_RATE` | `1000` | Documents per second a migration copies; `0` is unthrottled |
+| `SHUFFLE_OPENSEARCH_MAX_WRITE_BLOCK` | `30s` | Longest write block of a migration before it is rolled back |
+| `SHUFFLE_OPENSEARCH_BACKUP_RETENTION` | `7d` | How long indices replaced by a migration are kept (write-blocked); `0` deletes them right away |
+| `SHUFFLE_OPENSEARCH_RETENTION_EXECUTIONS` | off | Delete finished executions older than this, e.g. `365d` |
+| `SHUFFLE_OPENSEARCH_RETENTION_NOTIFICATIONS` | off | Delete notifications older than this |
+| `SHUFFLE_OPENSEARCH_RETENTION_LOGS` | off | Delete log generations whose successor is older than this |
+| `SHUFFLE_OPENSEARCH_ROLLOVER_MAX_AGE` / `_MAX_SIZE` / `_MAX_DOCS` | `90d` / `40gb` / `1000000` | Rollover of log indices |
+
+Replicas: every index, including the state index and the backups, keeps
+`SHUFFLE_OPENSEARCH_REPLICAS` copies, so losing a node loses no data; that
+needs at least as many additional data nodes. Indices Shuffle creates on
+first use start with the cluster's default replicas until the next
+maintenance pass: on clusters with node-local disks set the cluster default
+(`index.number_of_replicas` of a cluster-wide template the cluster
+administrator owns) to at least 1 as well.
+
+### Rollout
+
+- The first start after the upgrade adopts or migrates the indices. Run
+  `osindex plan` with the new image beforehand to see what it will do; a
+  migration copies the affected index once (disk space for a second copy
+  until the backup retention ends).
+- Old backend replicas still running during a rolling update write to the
+  same aliases and do not touch the layout. Before going back to an earlier
+  version, set `SHUFFLE_SKIP_OPENSEARCH_INDEX_INIT=true` on it: earlier
+  versions recreate their own layout on startup. The new version repairs
+  such changes on its next start or maintenance pass.
+- On OpenSearch before 3.7 rollover policies of earlier versions can attach
+  themselves to new indices through their index patterns (they then fail,
+  which is harmless but noisy); remove them once before the upgrade (see
+  below).
+
+### Permissions
+
+The OpenSearch user needs:
+
+- all index permissions on the Shuffle indices: `<prefix>_*`, provided the
+  prefix belongs to this installation alone; otherwise the exact names
+  (`osindex plan` lists them)
+- the cluster permissions `cluster:monitor/main`, `cluster:monitor/task/get`,
+  `indices:data/write/bulk*`, `indices:data/write/reindex`,
+  `indices:data/read/scroll*` and `indices:data/read/mget*`. OpenSearch checks
+  the last four on the cluster, not only on the index
+
+The backend checks them on startup (it creates and deletes the probe
+indices `<prefix>_shuffle_index_state-probe-*`) and logs what is missing.
+Shuffle does not use rollover policies or index templates: their
+permissions cannot be limited to the Shuffle indices.
+
+### Command line
+
+The backend binary manages the indices from the command line as well, so
+it works wherever the backend image is available, without network access
+beyond OpenSearch:
+
+```bash
+kubectl exec deploy/<release>-backend -- <backend binary> osindex plan      # show what would change
+kubectl exec deploy/<release>-backend -- <backend binary> osindex migrate   # also retries a failed migration now
+kubectl exec deploy/<release>-backend -- <backend binary> osindex maintain
+```
+
+It uses the same `SHUFFLE_OPENSEARCH_*` variables as the backend. The admin
+endpoint for index repair only shows the plan to organisation admins; a
+support user or `osindex migrate` starts a repair.
+
+Earlier Shuffle versions created rollover policies and index templates; an
+administrator removes them once with an administrative OpenSearch user:
+
+```bash
+kubectl exec -i deploy/<release>-backend -- <backend binary> osindex -user <admin> -password-stdin cleanup
+```
+
+The command reads the password from standard input (type it and press
+Enter), so it appears neither in the process list nor in the shell history.
+It only removes policies and templates whose index patterns name nothing
+but this installation's indices.
+
+Administrators who sign in to OpenSearch Dashboards only (e.g. with single
+sign-on and MFA, so they have no password for the REST API) print the same
+requests for the Dev Tools console instead; this needs no connection:
+
+```bash
+kubectl exec deploy/<release>-backend -- <backend binary> osindex cleanup-commands
+```
+
+The requests do not depend on the cluster, only on the index prefix; with
+the prefix `<prefix>`:
+
+```
+# Detach rollover policies from the Shuffle indices
+POST _plugins/_ism/remove/<prefix>_workflowexecution,<prefix>_workflowexecution-*,<prefix>_<prefix>_workflowexecution,<prefix>_<prefix>_workflowexecution-*
+POST _plugins/_ism/remove/<prefix>_workflowexecution_live,<prefix>_workflowexecution_live-*,<prefix>_<prefix>_workflowexecution_live,<prefix>_<prefix>_workflowexecution_live-*
+POST _plugins/_ism/remove/<prefix>_workflow,<prefix>_workflow-*,<prefix>_<prefix>_workflow,<prefix>_<prefix>_workflow-*
+POST _plugins/_ism/remove/<prefix>_workflowapp,<prefix>_workflowapp-*,<prefix>_<prefix>_workflowapp,<prefix>_<prefix>_workflowapp-*
+POST _plugins/_ism/remove/<prefix>_environments,<prefix>_environments-*,<prefix>_<prefix>_environments,<prefix>_<prefix>_environments-*
+POST _plugins/_ism/remove/<prefix>_org_statistics,<prefix>_org_statistics-*,<prefix>_<prefix>_org_statistics,<prefix>_<prefix>_org_statistics-*
+POST _plugins/_ism/remove/<prefix>_org_cache,<prefix>_org_cache-*,<prefix>_<prefix>_org_cache,<prefix>_<prefix>_org_cache-*
+POST _plugins/_ism/remove/<prefix>_notifications,<prefix>_notifications-*,<prefix>_<prefix>_notifications,<prefix>_<prefix>_notifications-*
+POST _plugins/_ism/remove/<prefix>_datastore_ngram,<prefix>_datastore_ngram-*,<prefix>_<prefix>_datastore_ngram,<prefix>_<prefix>_datastore_ngram-*
+POST _plugins/_ism/remove/<prefix>_datastore_category,<prefix>_datastore_category-*,<prefix>_<prefix>_datastore_category,<prefix>_<prefix>_datastore_category-*
+POST _plugins/_ism/remove/<prefix>_oauth_clients,<prefix>_oauth_clients-*,<prefix>_<prefix>_oauth_clients,<prefix>_<prefix>_oauth_clients-*
+POST _plugins/_ism/remove/<prefix>_oauth_tokens,<prefix>_oauth_tokens-*,<prefix>_<prefix>_oauth_tokens,<prefix>_<prefix>_oauth_tokens-*
+POST _plugins/_ism/remove/<prefix>_shuffle_logs,<prefix>_shuffle_logs-*,<prefix>_<prefix>_shuffle_logs,<prefix>_<prefix>_shuffle_logs-*
+POST _plugins/_ism/remove/<prefix>_workflow_revisions,<prefix>_workflow_revisions-*,<prefix>_<prefix>_workflow_revisions,<prefix>_<prefix>_workflow_revisions-*
+POST _plugins/_ism/remove/<prefix>_org_cache_revisions,<prefix>_org_cache_revisions-*,<prefix>_<prefix>_org_cache_revisions,<prefix>_<prefix>_org_cache_revisions-*
+
+# Rollover policy of upstream Shuffle. Its name is the same for every Shuffle
+# installation in the cluster: check its ism_template index_patterns first and
+# skip it if they name indices of another installation.
+GET _plugins/_ism/policies/shuffle-rollover
+DELETE _plugins/_ism/policies/shuffle-rollover
+
+# Rollover policies and index templates of earlier builds. The template names
+# carry no prefix: check that their index_patterns only name this installation's
+# indices before deleting them.
+DELETE _plugins/_ism/policies/shuffle-rollover-<prefix>_workflowexecution
+GET _index_template/shuffle-workflowexecution-mapping
+DELETE _index_template/shuffle-workflowexecution-mapping
+DELETE _plugins/_ism/policies/shuffle-rollover-<prefix>_shuffle_logs
+GET _index_template/shuffle-shuffle_logs-mapping
+DELETE _index_template/shuffle-shuffle_logs-mapping
+DELETE _plugins/_ism/policies/shuffle-rollover-<prefix>_workflow_revisions
+GET _index_template/shuffle-workflow_revisions-mapping
+DELETE _index_template/shuffle-workflow_revisions-mapping
+DELETE _plugins/_ism/policies/shuffle-rollover-<prefix>_org_cache_revisions
+GET _index_template/shuffle-org_cache_revisions-mapping
+DELETE _index_template/shuffle-org_cache_revisions-mapping
+```
+
+A `404` for a policy or template means it never existed. Run each `GET`
+before the `DELETE` below it and skip the `DELETE` if the result names
+indices of another installation. The cleanup is optional on 3.7 and later:
+adopted indices carry no rollover alias, so a remaining policy cannot roll
+them over.
