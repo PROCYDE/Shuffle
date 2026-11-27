@@ -1,0 +1,94 @@
+# Rebases the PROCYDE stacks of Shuffle, shuffle-shared and shuffle-orborus
+# onto the latest upstream, builds every commit and runs the tests
+# (procyde/sync-upstream.sh), raises dependencies with HIGH or CRITICAL
+# vulnerabilities (procyde/update-deps.sh). Publishes the result (procyde/publish.sh) when
+# the repository variable SYNC_PUBLISH is "true" or the manual run asks for
+# it. Opens or updates an issue when the update needs a human.
+#
+# Build and tests run upstream code that nobody here has reviewed yet, so they
+# run without any write credentials: the forks are public and cloned
+# anonymously. The GitHub App token that may push to the three forks is only
+# created for the publish step and only given to that step.
+name: procyde upstream sync
+
+on:
+  schedule:
+    - cron: "17 4 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the updated stacks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: procyde-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository_owner == 'PROCYDE'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Workspace
+        run: |
+          git config --global user.name "${{ vars.SYNC_GIT_NAME }}"
+          git config --global user.email "${{ vars.SYNC_GIT_EMAIL }}"
+          git clone -q https://github.com/PROCYDE/Shuffle.git ws/shuffle
+          ws/shuffle/procyde/workspace.sh ws
+          for r in shuffle shuffle-shared shuffle-orborus; do
+            b=$(git -C ws/$r symbolic-ref --short HEAD)
+            git -C ws/$r checkout -q "$b"
+          done
+
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+      - name: devenv
+        # The devenv release the repository is locked to.
+        run: nix profile add "github:cachix/devenv/$(jq -r .nodes.devenv.locked.rev ws/shuffle/devenv.lock)"
+
+      - name: Rebase, build and test
+        working-directory: ws/shuffle
+        run: devenv shell -- env SHUFFLE_WS="$GITHUB_WORKSPACE/ws" procyde/sync-upstream.sh --integration
+
+      - name: Raise vulnerable dependencies
+        working-directory: ws/shuffle
+        run: devenv shell -- env SHUFFLE_WS="$GITHUB_WORKSPACE/ws" procyde/update-deps.sh
+
+      - name: GitHub App token for the three forks
+        if: vars.SYNC_PUBLISH == 'true' || inputs.publish
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ vars.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_KEY }}
+          owner: PROCYDE
+          repositories: Shuffle,shuffle-shared,shuffle-orborus
+
+      - name: Publish
+        if: vars.SYNC_PUBLISH == 'true' || inputs.publish
+        working-directory: ws/shuffle
+        env:
+          # disable-upstream-workflows.sh: the app needs Actions write access
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          # Pushes authenticate with the app token for this step only; nothing
+          # is written to the git configuration on disk.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ steps.app.outputs.token }}@github.com/PROCYDE/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/PROCYDE/
+        run: devenv shell -- env SHUFFLE_WS="$GITHUB_WORKSPACE/ws" procyde/publish.sh
+
+      - name: Report
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Upstream update needs attention"
+          body="The automated upstream update failed: ${RUN_URL}. Run procyde/sync-upstream.sh locally, resolve the conflict or failing test, then procyde/publish.sh."
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$n" ]; then gh issue comment -R "$GITHUB_REPOSITORY" "$n" --body "$body"; else gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"; fi

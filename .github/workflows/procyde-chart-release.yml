@@ -1,0 +1,79 @@
+# Publishes the Helm chart of every fork version to Harbor.
+#
+# Triggered by the fork version tags procyde/YEAR.MONTH.N that publish.sh
+# (or the upstream sync workflow) pushes; chart version and app version are
+# the fork version, e.g. 2026.11.0. A manual run republishes an existing tag.
+#
+# Needs the environment "harbor" with
+#   variables: HARBOR_REGISTRY (e.g. registry.example.com),
+#              HARBOR_CHART_REPOSITORY (OCI path below the registry, e.g. library/charts)
+#   secrets:   HARBOR_USERNAME, HARBOR_TOKEN (a robot account allowed to push charts)
+name: procyde chart release
+
+on:
+  push:
+    tags:
+      - "procyde/*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing fork version tag, e.g. procyde/2026.11.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: procyde-chart-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: harbor
+    steps:
+      - name: Version
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version=${TAG#procyde/}
+          if ! [[ $TAG == procyde/* && $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::$TAG is not a fork version tag (procyde/YEAR.MONTH.N)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.version.outputs.ref }}
+          persist-credentials: false
+
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.18.4
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          chart=functions/kubernetes/charts/shuffle
+          helm dependency update "$chart"
+          helm lint "$chart"
+          helm package "$chart" --version "$VERSION" --app-version "$VERSION" --destination dist
+
+      - name: Push
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          HARBOR_REGISTRY: ${{ vars.HARBOR_REGISTRY }}
+          HARBOR_CHART_REPOSITORY: ${{ vars.HARBOR_CHART_REPOSITORY }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_TOKEN: ${{ secrets.HARBOR_TOKEN }}
+        run: |
+          for v in HARBOR_REGISTRY HARBOR_CHART_REPOSITORY HARBOR_USERNAME HARBOR_TOKEN; do
+            [ -n "${!v}" ] || { echo "::error::$v is not set in the environment harbor"; exit 1; }
+          done
+          printf '%s' "$HARBOR_TOKEN" | helm registry login "$HARBOR_REGISTRY" --username "$HARBOR_USERNAME" --password-stdin
+          helm push "dist/shuffle-$VERSION.tgz" "oci://$HARBOR_REGISTRY/$HARBOR_CHART_REPOSITORY"
+          echo "Published oci://$HARBOR_REGISTRY/$HARBOR_CHART_REPOSITORY/shuffle:$VERSION" >> "$GITHUB_STEP_SUMMARY"
