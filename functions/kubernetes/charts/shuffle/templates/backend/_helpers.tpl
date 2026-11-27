@@ -110,6 +110,26 @@ SHUFFLE_OPENSEARCH_USERNAME: "{{ .Values.backend.openSearch.username }}"
 SHUFFLE_OPENSEARCH_CERTIFICATE_FILE: "{{ .Values.backend.openSearch.certificateFile }}"
 SHUFFLE_OPENSEARCH_SKIPSSL_VERIFY: "{{ .Values.backend.openSearch.skipSSLVerify }}"
 SHUFFLE_OPENSEARCH_INDEX_PREFIX: "{{ .Values.backend.openSearch.indexPrefix }}"
+{{- with .Values.backend.openSearch.indices }}
+SHUFFLE_OPENSEARCH_REPLICAS: {{ .replicas | quote }}
+SHUFFLE_OPENSEARCH_SHARDS: {{ .shards | quote }}
+SHUFFLE_OPENSEARCH_REFRESH_INTERVAL: {{ .refreshInterval | quote }}
+SHUFFLE_OPENSEARCH_ALLOW_SINGLE_COPY: {{ .allowSingleCopy | default false | quote }}
+SHUFFLE_OPENSEARCH_COPY_RATE: {{ .copyRate | quote }}
+SHUFFLE_OPENSEARCH_MAX_WRITE_BLOCK: {{ .maxWriteBlock | quote }}
+SHUFFLE_OPENSEARCH_BACKUP_RETENTION: {{ .backupRetention | quote }}
+{{- with .retention }}
+{{- if .executions }}
+SHUFFLE_OPENSEARCH_RETENTION_EXECUTIONS: {{ .executions | quote }}
+{{- end }}
+{{- if .notifications }}
+SHUFFLE_OPENSEARCH_RETENTION_NOTIFICATIONS: {{ .notifications | quote }}
+{{- end }}
+{{- if .logs }}
+SHUFFLE_OPENSEARCH_RETENTION_LOGS: {{ .logs | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
 SHUFFLE_RERUN_SCHEDULE: "{{ .Values.backend.cleanupSchedule }}"
 TZ: "{{ .Values.shuffle.timezone }}"
 REGISTRY_URL: "{{ .Values.shuffle.appRegistry }}" # Used by app builder
