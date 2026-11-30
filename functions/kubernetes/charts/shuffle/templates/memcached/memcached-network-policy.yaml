@@ -1,0 +1,52 @@
+{{- if and .Values.memcached.enabled (not .Values.memcached.external.addresses) .Values.memcached.networkPolicy.enabled }}
+kind: NetworkPolicy
+apiVersion: {{ include "common.capabilities.networkPolicy.apiVersion" . }}
+metadata:
+  name: {{ include "shuffle.memcached.name" . }}
+  namespace: {{ include "common.names.namespace" . | quote }}
+  labels: {{- include "shuffle.memcached.labels" ( dict "customLabels" .Values.commonLabels "context" $ ) | nindent 4 }}
+  {{- if .Values.commonAnnotations }}
+  annotations: {{- include "common.tplvalues.render" ( dict "value" .Values.commonAnnotations "context" $ ) | nindent 4 }}
+  {{- end }}
+spec:
+  {{- $podLabels := include "common.tplvalues.merge" ( dict "values" ( list .Values.memcached.podLabels .Values.commonLabels ) "context" . ) }}
+  podSelector:
+    matchLabels: {{- include "shuffle.memcached.matchLabels" ( dict "customLabels" $podLabels "context" $ ) | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- if .Values.memcached.networkPolicy.allowExternalEgress }}
+    # memcached itself connects to nothing, but a service mesh sidecar does.
+    - {}
+    {{- else }}
+    # Allow DNS resolution with an in-cluster DNS server
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+    {{- if .Values.memcached.networkPolicy.extraEgress }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.memcached.networkPolicy.extraEgress "context" $ ) | nindent 4 }}
+    {{- end }}
+    {{- end }}
+  ingress:
+    # memcached has no authentication, and whoever can write to it can act as
+    # any Shuffle user: only the backend and the workers may connect. Apps run
+    # user code and must never reach it.
+    - ports:
+        - port: {{ .Values.memcached.containerPorts.memcached }}
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels: {{- include "shuffle.backend.matchLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels: {{- include "shuffle.worker.matchLabels" . | nindent 14 }}
+    {{- if .Values.memcached.networkPolicy.extraIngress }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.memcached.networkPolicy.extraIngress "context" $ ) | nindent 4 }}
+    {{- end }}
+{{- end }}
