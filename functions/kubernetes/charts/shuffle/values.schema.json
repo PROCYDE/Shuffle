@@ -4036,6 +4036,67 @@
                     }
                 }
             }
+        },
+        "memcached": {
+            "type": "object",
+            "description": "memcached for state shared between several backend or worker replicas",
+            "properties": {
+                "enabled": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Deploy memcached and use it from the backend and the workers"
+                },
+                "replicaCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 3,
+                    "description": "Number of memcached instances (1, or 3 or more; Shuffle needs a majority)"
+                },
+                "external": {
+                    "type": "object",
+                    "properties": {
+                        "addresses": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            },
+                            "default": [],
+                            "description": "Use these memcached servers (host:port) instead of deploying memcached"
+                        }
+                    }
+                },
+                "minReadySeconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 120,
+                    "description": "Seconds a restarted instance must be ready before the next one is replaced"
+                },
+                "memoryLimitMb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 256
+                },
+                "maxConnections": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 1024
+                },
+                "serviceAccount": {
+                    "type": "object",
+                    "properties": {
+                        "create": {
+                            "type": "boolean",
+                            "description": "Specifies whether a ServiceAccount should be created",
+                            "default": true
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "The name of the ServiceAccount to use (generated if empty and create is true)",
+                            "default": ""
+                        }
+                    }
+                }
+            }
         }
     }
 }

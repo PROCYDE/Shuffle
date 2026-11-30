@@ -1051,6 +1051,59 @@ set.
 | `volumePermissions.containerSecurityContext.seLinuxOptions` | Set SELinux options in init container                                                                                                                                                                                                               | `{}`                     |
 | `volumePermissions.containerSecurityContext.runAsUser`      | Set init container's Security Context runAsUser                                                                                                                                                                                                     | `0`                      |
 
+#### Memcached Parameters
+
+| Name                                                          | Description                                                                                               | Value                                                                            |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `memcached.enabled`                                           | Deploy memcached and use it from the backend and the workers                                              | `false`                                                                          |
+| `memcached.replicaCount`                                      | Number of memcached instances (1, or 3 or more)                                                           | `3`                                                                              |
+| `memcached.external.addresses`                                | Use these memcached servers (host:port) instead of deploying memcached                                    | `[]`                                                                             |
+| `memcached.image.registry`                                    | memcached image registry                                                                                  | `docker.io`                                                                      |
+| `memcached.image.repository`                                  | memcached image repository                                                                                | `library/memcached`                                                              |
+| `memcached.image.tag`                                         | memcached image tag                                                                                       | `1.6.42-alpine`                                                                  |
+| `memcached.image.digest`                                      | memcached image digest in the way sha256:aa.... Please note this parameter, if set, will override the tag | `""`                                                                             |
+| `memcached.image.pullPolicy`                                  | memcached image pull policy                                                                               | `IfNotPresent`                                                                   |
+| `memcached.image.pullSecrets`                                 | memcached image pull secrets                                                                              | `[]`                                                                             |
+| `memcached.containerPorts.memcached`                          | memcached port                                                                                            | `11211`                                                                          |
+| `memcached.minReadySeconds` | Seconds a restarted instance must be ready before the next one is replaced (see Multiple replicas below) | `120` |
+| `memcached.memoryLimitMb`                                     | Memory for cached items in MB (memcached --memory-limit); keep it below the container memory limit        | `256`                                                                            |
+| `memcached.maxConnections`                                    | Maximum simultaneous connections (memcached --conn-limit)                                                 | `1024`                                                                           |
+| `memcached.extraArgs`                                         | Additional memcached arguments                                                                            | `[]`                                                                             |
+| `memcached.resources`                                         | Container resources                                                                                       | `{"requests": {"cpu": "50m", "memory": "320Mi"}, "limits": {"memory": "384Mi"}}` |
+| `memcached.podSecurityContext.enabled`                        | Enable the pod security context                                                                           | `true`                                                                           |
+| `memcached.podSecurityContext.fsGroupChangePolicy`            | Set filesystem group change policy                                                                        | `Always`                                                                         |
+| `memcached.podSecurityContext.sysctls`                        | Set kernel settings using the sysctl interface                                                            | `[]`                                                                             |
+| `memcached.podSecurityContext.supplementalGroups`             | Set filesystem extra groups                                                                               | `[]`                                                                             |
+| `memcached.podSecurityContext.fsGroup`                        | Set the pod's filesystem group                                                                            | `11211`                                                                          |
+| `memcached.podSecurityContext.seccompProfile.type`            | Set the pod's seccomp profile                                                                             | `RuntimeDefault`                                                                 |
+| `memcached.containerSecurityContext.enabled`                  | Enable the container security context                                                                     | `true`                                                                           |
+| `memcached.containerSecurityContext.seLinuxOptions`           | Set SELinux options in container                                                                          | `{}`                                                                             |
+| `memcached.containerSecurityContext.runAsUser`                | Set the container's user                                                                                  | `11211`                                                                          |
+| `memcached.containerSecurityContext.runAsGroup`               | Set the container's group                                                                                 | `11211`                                                                          |
+| `memcached.containerSecurityContext.runAsNonRoot`             | Set the container's security context runAsNonRoot                                                         | `true`                                                                           |
+| `memcached.containerSecurityContext.privileged`               | Set the container's security context privileged                                                           | `false`                                                                          |
+| `memcached.containerSecurityContext.readOnlyRootFilesystem`   | Set the container's security context readOnlyRootFilesystem                                               | `true`                                                                           |
+| `memcached.containerSecurityContext.allowPrivilegeEscalation` | Set the container's security context allowPrivilegeEscalation                                             | `false`                                                                          |
+| `memcached.containerSecurityContext.capabilities.drop`        | List of capabilities to be dropped                                                                        | `["ALL"]`                                                                        |
+| `memcached.containerSecurityContext.seccompProfile.type`      | Set the container's seccomp profile                                                                       | `RuntimeDefault`                                                                 |
+| `memcached.podLabels`                                         | Extra labels for memcached pods                                                                           | `{}`                                                                             |
+| `memcached.podAnnotations`                                    | Annotations for memcached pods                                                                            | `{}`                                                                             |
+| `memcached.podAntiAffinityPreset`                             | Pod anti-affinity preset (soft or hard). Ignored if memcached.affinity is set                             | `soft`                                                                           |
+| `memcached.affinity`                                          | Affinity for memcached pods                                                                               | `{}`                                                                             |
+| `memcached.nodeSelector`                                      | Node labels for memcached pods                                                                            | `{}`                                                                             |
+| `memcached.tolerations`                                       | Tolerations for memcached pods                                                                            | `[]`                                                                             |
+| `memcached.topologySpreadConstraints`                         | Topology spread constraints for memcached pods                                                            | `[]`                                                                             |
+| `memcached.priorityClassName`                                 | Priority class for memcached pods                                                                         | `""`                                                                             |
+| `memcached.updateStrategy.type`                               | StatefulSet update strategy                                                                               | `RollingUpdate`                                                                  |
+| `memcached.serviceAccount.create`                             | Specifies whether a ServiceAccount should be created                                                      | `true`                                                                           |
+| `memcached.serviceAccount.name`                               | The name of the ServiceAccount to use (generated if empty and create is true)                             | `""`                                                                             |
+| `memcached.serviceAccount.annotations`                        | Additional ServiceAccount annotations (evaluated as a template)                                           | `{}`                                                                             |
+| `memcached.pdb.create`                                        | Create a PodDisruptionBudget (at most one instance unavailable)                                           | `true`                                                                           |
+| `memcached.networkPolicy.enabled`                             | Allow connections only from the backend and the workers                                                   | `true`                                                                           |
+| `memcached.networkPolicy.allowExternalEgress`                 | Allow any egress (memcached needs none, a service mesh sidecar does). When false, only DNS and extraEgress| `true`                                                                           |
+| `memcached.networkPolicy.extraIngress`                        | Extra ingress rules                                                                                       | `[]`                                                                             |
+| `memcached.networkPolicy.extraEgress`                         | Extra egress rules (ignored if allowExternalEgress=true)                                                  | `[]`                                                                             |
+
 #### OpenSearch Parameters
 
 | Name                 | Description                                           | Value  |
@@ -1186,6 +1239,47 @@ IP address.
 |---|---|---|
 | `SHUFFLE_REQUEST_LIMIT_PER_MINUTE` | built-in (5 for most endpoints) | Raise the limit of every endpoint to at least this many requests per minute and IP; `0` disables the limit |
 | `SHUFFLE_TRUSTED_PROXY_COUNT` | unset | Number of proxies in front of Shuffle; the client address is then taken from `X-Forwarded-For` as seen by the outermost trusted proxy instead of its first, client-controlled entry |
+
+## Multiple replicas
+
+One backend and one worker keep locks, logins and caches in their own memory.
+With more replicas (`backend.replicaCount`, the backend HPA, or
+`worker.replicaCount` with `worker.enableHelmDeployment`) they must share
+this state through memcached:
+
+```yaml
+memcached:
+  enabled: true      # deploys 3 instances and sets SHUFFLE_MEMCACHED for backend and workers
+backend:
+  replicaCount: 2
+```
+
+Without it, scheduled workflows run once per backend, execution results can
+be lost and OpenID Connect logins fail when the provider's callback reaches
+another backend.
+
+- Shuffle writes to every memcached instance and reads with a majority, so
+  one of three instances may fail. Use 1 instance (no redundancy) or 3 or
+  more; 2 tolerate no failure and are rejected.
+- memcached has no authentication, and whoever can write to it can act as
+  any Shuffle user. The chart's NetworkPolicy only admits the backend and the
+  workers (apps run user code and must never reach it); keep it enabled, and
+  in a service mesh also restrict port 11211 to the backend and worker
+  identities.
+- The cached state is volatile: restarting all instances at once aborts
+  logins in progress and empties the caches; everything persistent stays in
+  OpenSearch.
+- A restarted instance starts empty, so after a rolling update an entry
+  written before it began is only found while a majority of instances still
+  has it. `memcached.minReadySeconds` (default 120) spaces the restarts so
+  short-lived entries (execution and schedule locks, logins in progress)
+  expire or are rewritten in between. Updating memcached can still abort a
+  login or let a schedule run twice; do it in a quiet period, or set
+  `memcached.updateStrategy.type: OnDelete` and replace the pods by hand.
+- To use existing memcached servers, set `memcached.external.addresses`
+  (`host:port` of every instance) instead of `memcached.enabled`.
+- With more than one backend replica, file storage must be shared as well
+  (`storage.type: s3`).
 
 ## OpenSearch index management
 

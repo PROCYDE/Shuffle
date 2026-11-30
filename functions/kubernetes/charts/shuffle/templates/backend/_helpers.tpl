@@ -103,6 +103,9 @@ RUNNING_MODE: kubernetes
 IS_KUBERNETES: "true"
 SHUFFLE_APP_HOTLOAD_FOLDER: /shuffle-apps
 SHUFFLE_FILE_LOCATION: /shuffle-files
+{{- with include "shuffle.memcached.addresses" . }}
+SHUFFLE_MEMCACHED: {{ . | quote }}
+{{- end }}
 {{- if eq .Values.storage.type "s3" }}
 SHUFFLE_STORAGE_BACKEND: "s3"
 SHUFFLE_S3_ENDPOINT: {{ .Values.storage.s3.endpoint | quote }}
