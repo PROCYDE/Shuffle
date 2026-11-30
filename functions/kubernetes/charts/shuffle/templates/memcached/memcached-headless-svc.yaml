@@ -1,0 +1,25 @@
+{{- if and .Values.memcached.enabled (not .Values.memcached.external.addresses) }}
+{{- include "shuffle.memcached.validate" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-headless" (include "shuffle.memcached.name" .) | trunc 63 }}
+  namespace: {{ include "common.names.namespace" . | quote }}
+  labels: {{- include "shuffle.memcached.labels" ( dict "customLabels" .Values.commonLabels "context" $ ) | nindent 4 }}
+  {{- if .Values.commonAnnotations }}
+  annotations: {{- include "common.tplvalues.render" ( dict "value" .Values.commonAnnotations "context" $ ) | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  # Keep every instance resolvable while it starts; Shuffle skips instances it
+  # cannot reach for a while.
+  publishNotReadyAddresses: true
+  ports:
+    - name: tcp-memcached
+      port: {{ .Values.memcached.containerPorts.memcached }}
+      targetPort: memcached
+      protocol: TCP
+  {{- $podLabels := include "common.tplvalues.merge" ( dict "values" ( list .Values.memcached.podLabels .Values.commonLabels ) "context" . ) }}
+  selector: {{- include "shuffle.memcached.matchLabels" ( dict "customLabels" $podLabels "context" $ ) | nindent 4 }}
+{{- end }}

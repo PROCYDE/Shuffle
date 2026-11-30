@@ -25,3 +25,12 @@ To access shuffle using port-forwarding:
 1. Run `kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "shuffle.frontend.name" . }} 8080:http`
 2. Visit http://localhost:8080 with your browser
 3. Create the administrator account, if not already done
+
+{{- $memcached := include "shuffle.memcached.addresses" . }}
+{{- if and (not $memcached) (or (gt (int .Values.backend.replicaCount) 1) .Values.backend.autoscaling.hpa.enabled (and .Values.worker.enableHelmDeployment (gt (int .Values.worker.replicaCount) 1))) }}
+
+WARNING: more than one backend or worker replica without memcached. The
+replicas do not share locks, logins and caches: scheduled workflows run more
+than once, execution results can be lost and OpenID Connect logins fail.
+Set memcached.enabled=true (or memcached.external.addresses).
+{{- end }}
