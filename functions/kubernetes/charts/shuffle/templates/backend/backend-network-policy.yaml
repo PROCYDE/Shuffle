@@ -29,6 +29,15 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+    {{- if and .Values.memcached.enabled (not .Values.memcached.external.addresses) }}
+    # Allow connections to memcached
+    - ports:
+        - port: {{ .Values.memcached.containerPorts.memcached }}
+          protocol: TCP
+      to:
+        - podSelector:
+            matchLabels: {{- include "shuffle.memcached.matchLabels" . | nindent 14 }}
+    {{- end }}
     {{- if .Values.backend.networkPolicy.extraEgress }}
     {{- include "common.tplvalues.render" ( dict "value" .Values.backend.networkPolicy.extraEgress "context" $ ) | nindent 4 }}
     {{- end }}
