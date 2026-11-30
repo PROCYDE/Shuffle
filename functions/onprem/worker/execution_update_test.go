@@ -693,16 +693,40 @@ func TestExecutionUpdateLockBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(data)
-	start := strings.Index(source, "func setWorkflowExecution(")
-	end := strings.Index(source[start:], "\nfunc ")
-	save := source[start : start+end]
-	write := strings.Index(save, "err = shuffle.SetCache(ctx, cacheKey, execData, 30)")
-	release := strings.Index(save, "releaseUpdateLock[0]()")
-	dispatch := strings.Index(save, "handleExecutionResult(workflowExecution)")
-	if write < 0 || release <= write || dispatch <= release {
-		t.Fatal("update lock must cover persistence, but not dispatch or callbacks")
+	body := func(name string) string {
+		start := strings.Index(source, "func "+name+"(")
+		if start < 0 {
+			t.Fatalf("%s not found", name)
+		}
+		end := strings.Index(source[start:], "\nfunc ")
+		if end < 0 {
+			return source[start:]
+		}
+		return source[start : start+end]
 	}
-	if !strings.Contains(source, "setWorkflowExecution(ctx, *workflowExecution, dbSave, releaseClaim)") {
+
+	// persistWorkerExecution writes the snapshot under the update lock and
+	// releases it before returning; dispatch and callbacks follow in
+	// continueWorkerExecution, outside the lock.
+	persist := body("persistWorkerExecution")
+	write := strings.Index(persist, "err = shuffle.SetCache(ctx, cacheKey, execData, 30)")
+	release := strings.LastIndex(persist, "releaseUpdateLock[0]()")
+	if write < 0 || release <= write {
+		t.Fatal("update lock must cover persistence")
+	}
+	if strings.Contains(persist, "handleExecutionResult(") {
+		t.Fatal("update lock must not cover dispatch or callbacks")
+	}
+	save := body("setWorkflowExecution")
+	persisted := strings.Index(save, "persistWorkerExecution(")
+	continued := strings.Index(save, "continueWorkerExecution(")
+	if persisted < 0 || continued <= persisted {
+		t.Fatal("setWorkflowExecution must persist and release the lock before dispatching")
+	}
+	if !strings.Contains(body("continueWorkerExecution"), "handleExecutionResult(workflowExecution)") {
+		t.Fatal("dispatch is no longer in continueWorkerExecution")
+	}
+	if !strings.Contains(source, "persistWorkerExecution(ctx, *workflowExecution, releaseClaim)") {
 		t.Fatal("transaction does not pass its lock release to the cache writer")
 	}
 }
