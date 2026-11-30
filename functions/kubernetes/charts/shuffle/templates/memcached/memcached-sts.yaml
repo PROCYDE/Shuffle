@@ -1,0 +1,95 @@
+{{- if and .Values.memcached.enabled (not .Values.memcached.external.addresses) }}
+apiVersion: {{ include "common.capabilities.statefulset.apiVersion" . }}
+kind: StatefulSet
+metadata:
+  name: {{ include "shuffle.memcached.name" . }}
+  namespace: {{ include "common.names.namespace" . | quote }}
+  labels: {{- include "shuffle.memcached.labels" ( dict "customLabels" .Values.commonLabels "context" $ ) | nindent 4 }}
+  {{- if .Values.commonAnnotations }}
+  annotations: {{- include "common.tplvalues.render" ( dict "value" .Values.commonAnnotations "context" $ ) | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.memcached.replicaCount }}
+  serviceName: {{ printf "%s-headless" (include "shuffle.memcached.name" .) | trunc 63 }}
+  # Instances are independent caches: start and replace them in parallel.
+  podManagementPolicy: Parallel
+  {{- if .Values.memcached.minReadySeconds }}
+  # A restarted instance starts empty. Waiting before the next one is
+  # replaced lets short-lived entries (locks, login state) expire or be
+  # written again to a majority of instances.
+  minReadySeconds: {{ .Values.memcached.minReadySeconds }}
+  {{- end }}
+  {{- $podLabels := include "common.tplvalues.merge" ( dict "values" ( list .Values.memcached.podLabels .Values.commonLabels ) "context" . ) }}
+  selector:
+    matchLabels: {{- include "shuffle.memcached.matchLabels" ( dict "customLabels" $podLabels "context" $ ) | nindent 6 }}
+  {{- if .Values.memcached.updateStrategy }}
+  updateStrategy: {{- toYaml .Values.memcached.updateStrategy | nindent 4 }}
+  {{- end }}
+  template:
+    metadata:
+      labels: {{- include "shuffle.memcached.labels" ( dict "customLabels" $podLabels "context" $ ) | nindent 8 }}
+      {{- if .Values.memcached.podAnnotations }}
+      annotations: {{- include "common.tplvalues.render" (dict "value" .Values.memcached.podAnnotations "context" $) | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "shuffle.memcached.imagePullSecrets" . | nindent 6 }}
+      # memcached does not talk to the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- if .Values.memcached.affinity }}
+      affinity: {{- include "common.tplvalues.render" ( dict "value" .Values.memcached.affinity "context" $) | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity: {{- include "common.affinities.pods" (dict "type" .Values.memcached.podAntiAffinityPreset "component" "memcached" "customLabels" $podLabels "context" $) | nindent 10 }}
+      {{- end }}
+      {{- if .Values.memcached.nodeSelector }}
+      nodeSelector: {{- include "common.tplvalues.render" ( dict "value" .Values.memcached.nodeSelector "context" $) | nindent 8 }}
+      {{- end }}
+      {{- if .Values.memcached.tolerations }}
+      tolerations: {{- include "common.tplvalues.render" (dict "value" .Values.memcached.tolerations "context" .) | nindent 8 }}
+      {{- end }}
+      {{- if .Values.memcached.topologySpreadConstraints }}
+      topologySpreadConstraints: {{- include "common.tplvalues.render" (dict "value" .Values.memcached.topologySpreadConstraints "context" .) | nindent 8 }}
+      {{- end }}
+      {{- if .Values.memcached.priorityClassName }}
+      priorityClassName: {{ .Values.memcached.priorityClassName | quote }}
+      {{- end }}
+      {{- if .Values.memcached.podSecurityContext.enabled }}
+      securityContext: {{- include "common.compatibility.renderSecurityContext" (dict "secContext" .Values.memcached.podSecurityContext "context" $) | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: memcached
+          image: {{ include "shuffle.memcached.image" . }}
+          imagePullPolicy: {{ .Values.memcached.image.pullPolicy }}
+          {{- if .Values.memcached.containerSecurityContext.enabled }}
+          securityContext: {{- include "common.compatibility.renderSecurityContext" (dict "secContext" .Values.memcached.containerSecurityContext "context" $) | nindent 12 }}
+          {{- end }}
+          command:
+            - memcached
+          args:
+            - --port={{ .Values.memcached.containerPorts.memcached }}
+            # No UDP: it is not used and allows reflection attacks.
+            - --udp-port=0
+            - --memory-limit={{ .Values.memcached.memoryLimitMb }}
+            - --conn-limit={{ .Values.memcached.maxConnections }}
+            {{- range .Values.memcached.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: memcached
+              containerPort: {{ .Values.memcached.containerPorts.memcached }}
+              protocol: TCP
+          livenessProbe:
+            tcpSocket:
+              port: memcached
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            tcpSocket:
+              port: memcached
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          {{- if .Values.memcached.resources }}
+          resources: {{- toYaml .Values.memcached.resources | nindent 12 }}
+          {{- end }}
+{{- end }}

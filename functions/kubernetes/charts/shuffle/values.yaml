@@ -2811,6 +2811,149 @@ volumePermissions:
     seLinuxOptions: {}
     runAsUser: 0
 
+## @section Memcached Parameters
+##
+## State that several backend or worker replicas share: locks for execution
+## updates, scheduled workflows run once, OpenID Connect logins, request
+## limits and caches. Required for more than one backend or worker replica;
+## a single replica keeps this state in its own memory.
+##
+## Shuffle writes to every instance and reads with a majority (quorum): use
+## 1 instance (no redundancy) or 3 or more. memcached has no authentication,
+## and whoever can write to it can act as any Shuffle user, so only the
+## backend and the workers may reach it (see memcached.networkPolicy).
+##
+memcached:
+  ## @param memcached.enabled Deploy memcached and use it from the backend and the workers
+  ##
+  enabled: false
+  ## @param memcached.replicaCount Number of memcached instances (1, or 3 or more)
+  ##
+  replicaCount: 3
+  ## @param memcached.external.addresses Use these memcached servers (host:port) instead of deploying memcached
+  ##
+  external:
+    addresses: []
+  ## @param memcached.image.registry memcached image registry
+  ## @param memcached.image.repository memcached image repository
+  ## @param memcached.image.tag memcached image tag
+  ## @param memcached.image.digest memcached image digest in the way sha256:aa.... Please note this parameter, if set, will override the tag
+  ## @param memcached.image.pullPolicy memcached image pull policy
+  ## @param memcached.image.pullSecrets memcached image pull secrets
+  ##
+  image:
+    registry: docker.io
+    repository: library/memcached
+    tag: 1.6.42-alpine
+    digest: ""
+    pullPolicy: IfNotPresent
+    pullSecrets: []
+  ## @param memcached.containerPorts.memcached memcached port
+  ##
+  containerPorts:
+    memcached: 11211
+  ## @param memcached.minReadySeconds Seconds a restarted instance must be ready before the next one is replaced (see README: rolling updates)
+  ##
+  minReadySeconds: 120
+  ## @param memcached.memoryLimitMb Memory for cached items in MB (memcached --memory-limit); keep it below the container memory limit
+  ##
+  memoryLimitMb: 256
+  ## @param memcached.maxConnections Maximum simultaneous connections (memcached --conn-limit)
+  ##
+  maxConnections: 1024
+  ## @param memcached.extraArgs Additional memcached arguments
+  ##
+  extraArgs: []
+  ## @param memcached.resources Container resources
+  ##
+  resources:
+    requests:
+      cpu: 50m
+      memory: 320Mi
+    limits:
+      memory: 384Mi
+  ## @param memcached.podSecurityContext.enabled Enable the pod security context
+  ## @param memcached.podSecurityContext.fsGroupChangePolicy Set filesystem group change policy
+  ## @param memcached.podSecurityContext.sysctls Set kernel settings using the sysctl interface
+  ## @param memcached.podSecurityContext.supplementalGroups Set filesystem extra groups
+  ## @param memcached.podSecurityContext.fsGroup Set the pod's filesystem group
+  ## @param memcached.podSecurityContext.seccompProfile.type Set the pod's seccomp profile
+  ##
+  podSecurityContext:
+    enabled: true
+    fsGroupChangePolicy: Always
+    sysctls: []
+    supplementalGroups: []
+    fsGroup: 11211
+    seccompProfile:
+      type: RuntimeDefault
+  ## @param memcached.containerSecurityContext.enabled Enable the container security context
+  ## @param memcached.containerSecurityContext.seLinuxOptions [object,nullable] Set SELinux options in container
+  ## @param memcached.containerSecurityContext.runAsUser Set the container's user
+  ## @param memcached.containerSecurityContext.runAsGroup Set the container's group
+  ## @param memcached.containerSecurityContext.runAsNonRoot Set the container's security context runAsNonRoot
+  ## @param memcached.containerSecurityContext.privileged Set the container's security context privileged
+  ## @param memcached.containerSecurityContext.readOnlyRootFilesystem Set the container's security context readOnlyRootFilesystem
+  ## @param memcached.containerSecurityContext.allowPrivilegeEscalation Set the container's security context allowPrivilegeEscalation
+  ## @param memcached.containerSecurityContext.capabilities.drop List of capabilities to be dropped
+  ## @param memcached.containerSecurityContext.seccompProfile.type Set the container's seccomp profile
+  ##
+  containerSecurityContext:
+    enabled: true
+    seLinuxOptions: {}
+    runAsUser: 11211
+    runAsGroup: 11211
+    runAsNonRoot: true
+    privileged: false
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: RuntimeDefault
+  ## @param memcached.podLabels Extra labels for memcached pods
+  ##
+  podLabels: {}
+  ## @param memcached.podAnnotations Annotations for memcached pods
+  ##
+  podAnnotations: {}
+  ## @param memcached.podAntiAffinityPreset Pod anti-affinity preset (soft or hard). Ignored if memcached.affinity is set
+  ##
+  podAntiAffinityPreset: soft
+  ## @param memcached.affinity Affinity for memcached pods
+  ##
+  affinity: {}
+  ## @param memcached.nodeSelector Node labels for memcached pods
+  ##
+  nodeSelector: {}
+  ## @param memcached.tolerations Tolerations for memcached pods
+  ##
+  tolerations: []
+  ## @param memcached.topologySpreadConstraints Topology spread constraints for memcached pods
+  ##
+  topologySpreadConstraints: []
+  ## @param memcached.priorityClassName Priority class for memcached pods
+  ##
+  priorityClassName: ""
+  ## @param memcached.updateStrategy.type StatefulSet update strategy
+  ##
+  updateStrategy:
+    type: RollingUpdate
+  ## @param memcached.pdb.create Create a PodDisruptionBudget (at most one instance unavailable)
+  ##
+  pdb:
+    create: true
+  ## @param memcached.networkPolicy.enabled Allow connections only from the backend and the workers
+  ## @param memcached.networkPolicy.allowExternalEgress Allow any egress (memcached needs none, a service mesh sidecar does). When false, only DNS and extraEgress
+  ## @param memcached.networkPolicy.extraIngress [array] Extra ingress rules
+  ## @param memcached.networkPolicy.extraEgress [array] Extra egress rules (ignored if allowExternalEgress=true)
+  ##
+  networkPolicy:
+    enabled: true
+    allowExternalEgress: true
+    extraIngress: []
+    extraEgress: []
+
 ## @section OpenSearch Parameters
 ##
 
