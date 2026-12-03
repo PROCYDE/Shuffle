@@ -17,9 +17,11 @@ import (
 
 	"os"
 
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"net/url"
@@ -49,6 +51,15 @@ var cloudname = "cloud"
 
 var scheduledJobs = map[string]*newscheduler.Job{}
 var cronJobs = map[string]*gocron.Job{}
+
+// The schedules the jobs above were started with.
+var runningSchedules = map[string]shuffle.ScheduleOld{}
+
+// Schedules of other backends that could not be started in this form.
+var failedSchedules = map[string]shuffle.ScheduleOld{}
+
+// Set when the backend stops: schedules leave the next turn to the others.
+var stopping atomic.Bool
 var scheduledOrgs = map[string]*newscheduler.Job{}
 
 var CronScheduler = gocron.NewScheduler(time.UTC)
@@ -99,12 +110,13 @@ func registerScheduleRuntimeLocked(schedule shuffle.ScheduleOld, fallbackOrgID s
 	}
 
 	if checkCronSyntax(schedule.Frequency) {
-		cronJob, err := CronScheduler.Cron(schedule.Frequency).Do(scheduleExecutionJob(schedule, fallbackOrgID))
+		cronJob, err := CronScheduler.Cron(schedule.Frequency).Do(scheduleExecutionJob(schedule, 0, fallbackOrgID))
 		if err != nil {
 			return false, err
 		}
 
 		cronJobs[schedule.Id] = cronJob
+		runningSchedules[schedule.Id] = schedule
 		return true, nil
 	}
 
@@ -117,12 +129,8 @@ func registerScheduleRuntimeLocked(schedule shuffle.ScheduleOld, fallbackOrgID s
 		}
 	}
 
-	intervalJob, err := newscheduler.Every(seconds).Seconds().NotImmediately().Run(scheduleExecutionJob(schedule, fallbackOrgID))
-	if err != nil {
-		return false, err
-	}
-
-	scheduledJobs[schedule.Id] = intervalJob
+	scheduledJobs[schedule.Id] = runAtSlots(schedule, seconds, scheduleExecutionJob(schedule, seconds, fallbackOrgID))
+	runningSchedules[schedule.Id] = schedule
 	return true, nil
 }
 
@@ -134,6 +142,7 @@ func registerScheduleRuntime(schedule shuffle.ScheduleOld, fallbackOrgID string)
 
 func stopScheduleRuntimeLocked(scheduleID string) (bool, error) {
 	found := false
+	delete(runningSchedules, scheduleID)
 
 	if intervalJob, exists := scheduledJobs[scheduleID]; exists {
 		select {
@@ -154,34 +163,148 @@ func stopScheduleRuntimeLocked(scheduleID string) (bool, error) {
 	return found, nil
 }
 
-func scheduleExecutionJob(schedule shuffle.ScheduleOld, fallbackOrgID string) func() {
-	return func() {
-		if strings.TrimSpace(os.Getenv("SHUFFLE_MEMCACHED")) != "" {
-			windowSeconds := schedule.Seconds
-			if windowSeconds < 1 {
-				windowSeconds = 60
+func sameScheduleForm(a, b shuffle.ScheduleOld) bool {
+	return a.WorkflowId == b.WorkflowId && a.StartNode == b.StartNode && a.Frequency == b.Frequency && a.WrappedArgument == b.WrappedArgument
+}
+
+// sameSchedule also compares the creation time: the slots of an interval
+// schedule are counted from it.
+func sameSchedule(a, b shuffle.ScheduleOld) bool {
+	return sameScheduleForm(a, b) && a.CreationTime == b.CreationTime
+}
+
+// floorDiv returns d / interval rounded down.
+func floorDiv(d, interval time.Duration) int64 {
+	k := d / interval
+	if d < 0 && d%interval != 0 {
+		k--
+	}
+	return int64(k)
+}
+
+// runAtSlots runs job at the slots of an interval schedule: its creation time
+// plus multiples of the interval, the same instants on every backend. Like
+// the scheduler package, it does not start a run while the previous one is
+// still going.
+func runAtSlots(schedule shuffle.ScheduleOld, seconds int, job func()) *newscheduler.Job {
+	j := &newscheduler.Job{Quit: make(chan bool, 1)}
+	interval := time.Duration(seconds) * time.Second
+	origin := time.Unix(schedule.CreationTime, 0)
+	var running atomic.Bool
+	go func() {
+		for {
+			next := origin.Add(time.Duration(floorDiv(time.Since(origin), interval)+1) * interval)
+			timer := time.NewTimer(time.Until(next))
+			select {
+			case <-j.Quit:
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
-			claimTTL := windowSeconds
-			if claimTTL < 60 {
-				claimTTL = 60
-			} else if claimTTL > 2592000 {
-				claimTTL = 2592000
+			if running.CompareAndSwap(false, true) {
+				go func() {
+					defer running.Store(false)
+					job()
+				}()
+			}
+		}
+	}()
+	return j
+}
+
+// scheduleSlot returns the slot of an interval schedule nearest to t, so
+// backends whose clocks differ by less than half the interval agree on it.
+func scheduleSlot(schedule shuffle.ScheduleOld, seconds int, t time.Time) int64 {
+	interval := time.Duration(seconds) * time.Second
+	return floorDiv(t.Sub(time.Unix(schedule.CreationTime, 0))+interval/2, interval)
+}
+
+// syncSchedules takes over what other backends did with the schedules: a
+// schedule has to go on when the backend that created it is gone, and a
+// stopped or changed one must not run here in its old form.
+func syncSchedules(ctx context.Context, fallbackOrgID string) error {
+	found, err := shuffle.GetAllSchedules(ctx, "ALL")
+	if err != nil {
+		return err
+	}
+
+	scheduleJobsMu.Lock()
+	defer scheduleJobsMu.Unlock()
+	check := map[string]bool{}
+	for id := range runningSchedules {
+		check[id] = true
+	}
+	for _, schedule := range found {
+		if strings.EqualFold(schedule.Environment, "cloud") {
+			continue
+		}
+		running, exists := runningSchedules[schedule.Id]
+		if failed, ok := failedSchedules[schedule.Id]; ok && !exists {
+			running, exists = failed, true
+		}
+		check[schedule.Id] = !exists || !sameSchedule(running, schedule)
+	}
+	for id, differs := range check {
+		if !differs {
+			continue
+		}
+		// The search may be behind, the document itself is not.
+		stored, err := shuffle.GetSchedule(ctx, id)
+		if err != nil && err.Error() != "Schedule doesn't exist" {
+			log.Printf("[WARNING] Failed getting schedule %s: %s", id, err)
+			continue
+		}
+		running, exists := runningSchedules[id]
+		if err == nil && exists && sameSchedule(running, *stored) {
+			continue
+		}
+		if _, stopErr := stopScheduleRuntimeLocked(id); stopErr != nil {
+			return stopErr
+		}
+		if err == nil {
+			if _, err := registerScheduleRuntimeLocked(*stored, fallbackOrgID); err != nil {
+				log.Printf("[ERROR] Failed to start schedule %s: %s", id, err)
+				failedSchedules[id] = *stored
+			} else {
+				delete(failedSchedules, id)
+			}
+		}
+	}
+	return nil
+}
+
+// scheduleExecutionJob runs schedule; seconds is its interval, 0 for cron.
+func scheduleExecutionJob(schedule shuffle.ScheduleOld, seconds int, fallbackOrgID string) func() {
+	return func() {
+		firedAt := time.Now()
+		if strings.TrimSpace(os.Getenv("SHUFFLE_MEMCACHED")) != "" {
+			if stopping.Load() {
+				return
 			}
 
-			claimKey := fmt.Sprintf("schedule_execution_%s_%d", schedule.Id, time.Now().Unix()/int64(windowSeconds))
-			claimed, err := shuffle.ClaimCacheKey(claimKey, int32(claimTTL))
+			// Before the claim: a backend with an old form must not take the turn.
+			storedSchedule, err := shuffle.GetSchedule(context.Background(), schedule.Id)
+			if err != nil || !sameSchedule(*storedSchedule, schedule) {
+				log.Printf("[INFO] Skipping removed or changed schedule %s", schedule.Id)
+				return
+			}
+
+			// All backends run a schedule at the same moments (cron by the
+			// minute, intervals at their slots), so each run has its own key.
+			// The key outlives the differences between the clocks. Slots are
+			// counted from the creation, which a schedule created again with
+			// the same id starts anew.
+			claimKey := fmt.Sprintf("schedule_execution_%s_%d", schedule.Id, firedAt.Unix()/60)
+			if seconds > 0 {
+				claimKey = fmt.Sprintf("schedule_execution_%s_%d_slot_%d", schedule.Id, schedule.CreationTime, scheduleSlot(schedule, seconds, firedAt))
+			}
+			claimed, err := shuffle.ClaimCacheKey(claimKey, 300)
 			if err != nil {
 				log.Printf("[ERROR] Skipping schedule %s because its execution claim failed: %s", schedule.Id, err)
 				return
 			}
 			if !claimed {
 				log.Printf("[DEBUG] Schedule %s is running on another backend", schedule.Id)
-				return
-			}
-
-			storedSchedule, err := shuffle.GetSchedule(context.Background(), schedule.Id)
-			if err != nil || storedSchedule.WorkflowId != schedule.WorkflowId {
-				log.Printf("[INFO] Skipping removed schedule %s", schedule.Id)
 				return
 			}
 		}
@@ -238,8 +361,15 @@ func createSchedule(ctx context.Context, scheduleId, workflowId, name, startNode
 	defer scheduleJobsMu.Unlock()
 
 	if scheduleRuntimeExistsLocked(scheduleId) {
-		log.Printf("[INFO] Schedule %s is already registered. Skipping duplicate start", scheduleId)
-		return nil
+		// Another backend may have stopped it since.
+		stored, err := shuffle.GetSchedule(ctx, scheduleId)
+		if err == nil && sameScheduleForm(*stored, schedule) && sameSchedule(runningSchedules[scheduleId], *stored) {
+			log.Printf("[INFO] Schedule %s is already registered. Skipping duplicate start", scheduleId)
+			return nil
+		}
+		if _, err := stopScheduleRuntimeLocked(scheduleId); err != nil {
+			return err
+		}
 	}
 
 	err = shuffle.SetSchedule(ctx, schedule)
@@ -2557,6 +2687,24 @@ func iterateOpenApiGithub(fs billy.Filesystem, dir []os.FileInfo, extra string, 
 	return nil
 }
 
+// copiesOfApp returns the apps without an owner that have the name and version
+// of app, the oldest first.
+func copiesOfApp(apps []shuffle.WorkflowApp, app shuffle.WorkflowApp) []shuffle.WorkflowApp {
+	copies := []shuffle.WorkflowApp{}
+	for _, a := range apps {
+		if a.Name == app.Name && a.AppVersion == app.AppVersion && a.Owner == "" && a.ID != "" {
+			copies = append(copies, a)
+		}
+	}
+	sort.Slice(copies, func(i, j int) bool {
+		if copies[i].Created != copies[j].Created {
+			return copies[i].Created < copies[j].Created
+		}
+		return copies[i].ID < copies[j].ID
+	})
+	return copies
+}
+
 func setNewWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 	cors := shuffle.HandleCors(resp, request)
 	if cors {
@@ -2597,6 +2745,11 @@ func setNewWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	ctx := context.Background()
+	// The cached list may still contain an app that was just deleted: another
+	// request can have stored it again, or memcached missed the deletion.
+	if err := shuffle.DeleteCache(ctx, "workflowapps-sorted-1000"); err != nil {
+		log.Printf("[WARNING] Failed clearing the app list: %s", err)
+	}
 	allapps, err := shuffle.GetAllWorkflowApps(ctx, 1000, 0)
 	if err != nil {
 		log.Printf("Failed getting apps to verify: %s", err)
@@ -2619,6 +2772,28 @@ func setNewWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 		resp.WriteHeader(409)
 		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "App %s:%s already exists."}`, workflowapp.Name, workflowapp.AppVersion)))
 		return
+	}
+
+	// The app lists leave this app out, so it never counts as existing and
+	// cannot be found to delete it. An upload replaces it instead of adding
+	// one more copy each time.
+	hiddenCopies := []shuffle.WorkflowApp{}
+	if workflowapp.Name == "Shuffle Subflow" {
+		shuffle.DeleteCache(ctx, fmt.Sprintf("workflowapp_appname_%s", workflowapp.Name))
+		found, err := shuffle.FindWorkflowAppByName(ctx, workflowapp.Name)
+		if err != nil {
+			log.Printf("[WARNING] Failed looking for %s: %s", workflowapp.Name, err)
+			resp.WriteHeader(500)
+			resp.Write([]byte(`{"success": false}`))
+			return
+		}
+
+		hiddenCopies = copiesOfApp(found, workflowapp)
+		if len(hiddenCopies) > 0 && user.Role != "admin" {
+			resp.WriteHeader(409)
+			resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "App %s:%s already exists."}`, workflowapp.Name, workflowapp.AppVersion)))
+			return
+		}
 	}
 
 	err = shuffle.CheckWorkflowApp(workflowapp)
@@ -2682,6 +2857,10 @@ func setNewWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	workflowapp.ID = uuid.NewV4().String()
+	if len(hiddenCopies) > 0 {
+		workflowapp.ID = hiddenCopies[0].ID
+		workflowapp.Created = hiddenCopies[0].Created
+	}
 	workflowapp.IsValid = true
 	workflowapp.Generated = false
 	workflowapp.Activated = true
@@ -2702,12 +2881,24 @@ func setNewWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 		log.Printf("[INFO] Added %s:%s to the database", workflowapp.Name, workflowapp.AppVersion)
 	}
 
+	if len(hiddenCopies) > 0 {
+		for _, app := range hiddenCopies[1:] {
+			if err := shuffle.DeleteKey(ctx, "workflowapp", app.ID); err != nil {
+				log.Printf("[WARNING] Failed deleting the copy %s of %s:%s: %s", app.ID, app.Name, app.AppVersion, err)
+			}
+		}
+		shuffle.DeleteCache(ctx, fmt.Sprintf("workflowapp_appname_%s", workflowapp.Name))
+	}
+
 	cacheKey := fmt.Sprintf("workflowapps-sorted-100")
 	shuffle.DeleteCache(ctx, cacheKey)
 	cacheKey = fmt.Sprintf("workflowapps-sorted-500")
 	shuffle.DeleteCache(ctx, cacheKey)
 	cacheKey = fmt.Sprintf("workflowapps-sorted-1000")
 	shuffle.DeleteCache(ctx, cacheKey)
+	shuffle.DeleteCache(ctx, "all_apps")
+	shuffle.DeleteCache(ctx, fmt.Sprintf("apps_%s", user.Id))
+	shuffle.DeleteCache(ctx, fmt.Sprintf("apps_%s", user.ActiveOrg.Id))
 
 	resp.WriteHeader(200)
 	resp.Write([]byte(fmt.Sprintf(`{"success": true}`)))

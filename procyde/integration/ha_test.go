@@ -5,7 +5,8 @@
 //	cd procyde/integration && GOWORK=off go test -timeout 30m ./...
 //
 // The binaries are built from the workspace next to this repository. The
-// Kubernetes services, the Kubernetes API and the apps are ./stub.
+// Kubernetes services, the Kubernetes API, the apps and the OpenID provider
+// are ./stub.
 // HA_LOGS=<dir> keeps the logs of all containers. HA_APPS_REPEAT=1 lets the
 // apps repeat a result after every failure, as a patched SDK does.
 package integration
@@ -187,7 +188,7 @@ func start(t *testing.T) *cluster {
 		ctr := run("stub", testcontainers.ContainerRequest{
 			Image: image("BASE_IMAGE", "alpine:3.22"), Entrypoint: []string{"/bin/stub"},
 			Env:            map[string]string{"BACKENDS": replicas("backend", "5001"), "WORKERS": replicas("worker", "33333"), "APPS_REPEAT": os.Getenv("HA_APPS_REPEAT")},
-			NetworkAliases: map[string][]string{"+": {"kubernetes", "shuffle-backend", "shuffle-workers", "shuffle-tools-1-2-0", "shuffle-subflow-1-0-0", "shuffle-subflow-1-1-0"}},
+			NetworkAliases: map[string][]string{"+": {"kubernetes", "shuffle-backend", "shuffle-workers", "shuffle-tools-1-2-0", "shuffle-subflow-1-0-0", "shuffle-subflow-1-1-0", "idp"}},
 			ExposedPorts:   []string{"80/tcp", "5001/tcp"}, WaitingFor: wait.ForListeningPort("80/tcp"),
 			HostConfigModifier: func(config *container.HostConfig) {
 				config.Binds = []string{filepath.Join(dir, "stub") + ":/bin/stub:ro", dir + ":/certs:ro"}
@@ -303,7 +304,7 @@ func call(method, address string, body, answer any) error {
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("%s %s: %d %.300s", method, address, resp.StatusCode, data)
 	}
 	if answer == nil {
@@ -570,7 +571,8 @@ func (c *cluster) schedules(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// runs counts the executions of the next 30 seconds.
+	// runs counts the executions of the next 30 seconds: up to 7 slots of a
+	// 5 second interval, and the list may count one run early.
 	runs := func() int {
 		t.Helper()
 		before := count(workflow)
@@ -628,6 +630,180 @@ func (c *cluster) sessions(t *testing.T) {
 	}
 }
 
+// sso checks that an organization requiring single sign-on never accepts a
+// password login, on every backend: it answers with the redirect to the
+// provider, or with an error when the provider cannot be reached.
+func (c *cluster) sso(t *testing.T) {
+	var info struct {
+		ActiveOrg struct {
+			ID string `json:"id"`
+		} `json:"active_org"`
+	}
+	if err := call("GET", c.backend+"/api/v1/getinfo", nil, &info); err != nil {
+		t.Fatal(err)
+	}
+	configure := func(realm string, required bool) {
+		t.Helper()
+		config := object{"client_id": "shuffle", "SSORequired": required, "role_required": true}
+		if realm != "" {
+			config["openid_authorization"] = "http://idp/realms/" + realm + "/protocol/openid-connect/auth"
+			config["openid_token"] = "http://idp/realms/" + realm + "/protocol/openid-connect/token"
+		}
+		body := object{"org_id": info.ActiveOrg.ID, "editing": "sso_config", "sso_config": config}
+		if err := call("POST", c.backend+"/api/v1/orgs/"+info.ActiveOrg.ID, body, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// login answers without a session when single sign-on is required.
+	login := func() (int, string, string) {
+		resp, err := http.Post(c.backend+"/api/v1/login", "application/json", strings.NewReader(`{"username":"admin","password":"ha-test-password"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var answer struct {
+			Reason string `json:"reason"`
+			URL    string `json:"url"`
+		}
+		json.NewDecoder(resp.Body).Decode(&answer)
+		for _, cookie := range resp.Cookies() {
+			if cookie.Name == "session_token" && cookie.Value != "" && answer.Reason == "SSO_REDIRECT" {
+				t.Errorf("session cookie with the SSO redirect")
+			}
+		}
+		return resp.StatusCode, answer.Reason, answer.URL
+	}
+	// start follows the redirect like a browser on the login page: no session.
+	noRedirect := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	start := func(path string) (int, string) {
+		resp, err := noRedirect.Get(c.backend + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get("Location")
+	}
+	t.Cleanup(func() { configure("", false) })
+
+	configure("ha", true)
+	for range 6 {
+		status, reason, url := login()
+		if status != http.StatusOK || reason != "SSO_REDIRECT" || !strings.HasPrefix(url, "/api/v1/login_openid/start?") {
+			t.Errorf("provider reachable: %d %q %q, want the redirect", status, reason, url)
+			continue
+		}
+		if code, location := start(url); code/100 != 3 || !strings.HasPrefix(location, "http://idp/realms/ha/protocol/openid-connect/auth?") {
+			t.Errorf("start of the SSO login: %d %q, want the redirect to the provider", code, location)
+		}
+	}
+
+	configure("missing", true)
+	for range 6 {
+		status, reason, url := login()
+		if status == http.StatusOK && reason != "SSO_REDIRECT" {
+			t.Errorf("provider not found: %d %q, password login accepted", status, reason)
+		}
+		if status == http.StatusOK {
+			if code, location := start(url); code/100 == 3 && strings.HasPrefix(location, "http://idp/") {
+				t.Errorf("start without provider: %d %q", code, location)
+			}
+		}
+	}
+
+	configure("", false)
+	if status, reason, _ := login(); status != http.StatusOK || reason != "" {
+		t.Errorf("without single sign-on: %d %q, want a password login", status, reason)
+	}
+}
+
+// apps replaces every app by deleting it and uploading it again, as tools do
+// that keep the version, while others read the app lists all the time.
+func (c *cluster) apps(t *testing.T) {
+	const count, rounds = 12, 5
+	type app struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Version string `json:"app_version"`
+	}
+	upload := func(name string) error {
+		return call("PUT", c.backend+"/api/v1/apps", object{
+			"name": name, "app_version": "1.0.0", "description": "test", "contact_info": object{"name": "test"}, "environment": "Shuffle", "is_valid": true,
+			"actions": []object{{"name": "run", "label": "run", "environment": "Shuffle", "parameters": []object{}}},
+		}, nil)
+	}
+	for i := range count {
+		if err := upload(fmt.Sprintf("app %d", i)); err != nil {
+			t.Fatalf("first upload: %s", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var load sync.WaitGroup
+	for range 12 {
+		load.Go(func() {
+			for ctx.Err() == nil {
+				call("GET", c.backend+"/api/v1/apps", nil, nil)
+			}
+		})
+	}
+	failed := 0
+	for round := range rounds {
+		for i := range count {
+			name := fmt.Sprintf("app %d", i)
+			var list []app
+			if err := call("GET", c.backend+"/api/v1/apps", nil, &list); err != nil {
+				t.Fatal(err)
+			}
+			id := ""
+			for _, a := range list {
+				if a.Name == name {
+					id = a.ID
+				}
+			}
+			// The steps have to work at once: nobody waits for a cache.
+			if err := call("DELETE", c.backend+"/api/v1/apps/"+id, nil, nil); err != nil {
+				failed++
+				t.Logf("round %d, delete %s (%s): %s", round, name, id, err)
+			}
+			if err := upload(name); err != nil {
+				failed++
+				t.Logf("round %d, upload %s: %s", round, name, err)
+			}
+		}
+	}
+	cancel()
+	load.Wait()
+	if failed > 0 {
+		t.Errorf("%d of %d steps failed", failed, count*rounds*2)
+	}
+
+	// The lists leave this app out, an upload replaces all earlier copies.
+	for i := range 3 {
+		id := fmt.Sprintf("subflow-%d", i)
+		if err := call("PUT", c.opensearch+"/workflowapp/_doc/"+id+"?refresh=true", object{"id": id, "name": "Shuffle Subflow", "app_version": "1.0.0", "created": 100 + i, "is_valid": true}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := upload("Shuffle Subflow"); err != nil {
+			t.Errorf("upload Shuffle Subflow: %s", err)
+		}
+	}
+	var copies struct {
+		Hits struct {
+			Hits []struct {
+				ID string `json:"_id"`
+			} `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := call("POST", c.opensearch+"/workflowapp/_search", object{"query": object{"match_phrase": object{"name": "Shuffle Subflow"}}}, &copies); err != nil {
+		t.Fatal(err)
+	}
+	if len(copies.Hits.Hits) != 1 || copies.Hits.Hits[0].ID != "subflow-0" {
+		t.Errorf("Shuffle Subflow: want only subflow-0, got %v", copies.Hits.Hits)
+	}
+}
+
 func TestHighAvailability(t *testing.T) {
 	c := start(t)
 
@@ -647,6 +823,8 @@ func TestHighAvailability(t *testing.T) {
 
 	t.Run("sessions", c.sessions)
 	t.Run("schedules", c.schedules)
+	t.Run("apps", c.apps)
+	t.Run("sso", c.sso)
 	nothing := func() {}
 	t.Run("no fault", func(t *testing.T) { c.underLoad(t, expectation{limit: time.Minute}, nothing) })
 	if t.Failed() && os.Getenv("HA_KEEP_GOING") == "" {

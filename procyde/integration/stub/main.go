@@ -1,6 +1,7 @@
 // Command stub stands in for everything around Shuffle in the HA tests: the
-// Kubernetes services of the backends and workers, the Kubernetes API, and the
-// apps. It runs in one container with all their network aliases.
+// Kubernetes services of the backends and workers, the Kubernetes API, the
+// apps and an OpenID provider. It runs in one container with all their
+// network aliases.
 package main
 
 import (
@@ -45,7 +46,23 @@ func main() {
 		}
 		fmt.Fprint(w, "{}")
 	})
+	http.HandleFunc("GET /realms/ha/.well-known/openid-configuration", discovery)
 	log.Fatal(http.ListenAndServe(":80", nil))
+}
+
+// discovery is the discovery document of an OpenID provider. Logins only
+// start there: no test completes one.
+func discovery(w http.ResponseWriter, r *http.Request) {
+	issuer := "http://" + r.Host + "/realms/ha"
+	json.NewEncoder(w).Encode(map[string]any{
+		"issuer":                                issuer,
+		"authorization_endpoint":                issuer + "/protocol/openid-connect/auth",
+		"token_endpoint":                        issuer + "/protocol/openid-connect/token",
+		"jwks_uri":                              issuer + "/protocol/openid-connect/certs",
+		"response_types_supported":              []string{"code"},
+		"subject_types_supported":               []string{"public"},
+		"id_token_signing_alg_values_supported": []string{"RS256"},
+	})
 }
 
 // service balances connections like a Kubernetes service without a readiness

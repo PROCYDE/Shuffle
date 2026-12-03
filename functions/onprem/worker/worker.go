@@ -18,9 +18,11 @@ import (
 	"net/http/pprof"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	gomemcache "github.com/bradfitz/gomemcache/memcache"
@@ -72,7 +74,47 @@ var appContainerSecurityContext = os.Getenv("SHUFFLE_APP_CONTAINER_SECURITY_CONT
 var kubernetesNamespace = os.Getenv("KUBERNETES_NAMESPACE")
 
 var executionCount int64
-var executionContinuations sync.WaitGroup
+var executionContinuations continuations
+
+// continuations counts work that handlers started after answering. Unlike
+// sync.WaitGroup it may grow while drainOnStop waits: a handler can still run
+// after the server shut down.
+type continuations struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{}
+}
+
+func (c *continuations) Add() {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+func (c *continuations) Done() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n--
+	if c.n == 0 && c.idle != nil {
+		close(c.idle)
+		c.idle = nil
+	}
+}
+
+// Idle is closed once no work is running.
+func (c *continuations) Idle() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.n == 0 {
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	if c.idle == nil {
+		c.idle = make(chan struct{})
+	}
+	return c.idle
+}
 
 var baseimagename = os.Getenv("SHUFFLE_BASE_IMAGE_NAME")
 
@@ -1232,11 +1274,13 @@ func deployApp(cli *dockerclient.Client, image string, identifier string, env []
 			waitTime := time.Duration(rand.Intn(500)) * time.Millisecond
 
 			// Added a random delay + context timeout to ensure that the function returns, and only once
+			executionContinuations.Add()
 			time.AfterFunc(waitTime, func() {
+				defer executionContinuations.Done()
 				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 				defer cancel() // Cancel the context to release resources even if not used
 
-				go sendAppRequest(ctx, baseUrl, appName, exposedPort, &action, &workflowExecution, image, 0)
+				sendAppRequest(ctx, baseUrl, appName, exposedPort, &action, &workflowExecution, image, 0)
 			})
 		}
 
@@ -3427,7 +3471,7 @@ func runWorkflowExecutionTransaction(ctx context.Context, attempts int64, workfl
 	resp.WriteHeader(http.StatusOK)
 	resp.Write([]byte(`{"success": true}`))
 	// App server threads must not wait for work dispatched by their own callback.
-	executionContinuations.Add(1)
+	executionContinuations.Add()
 	go func() {
 		defer executionContinuations.Done()
 		if stopForAgent {
@@ -4577,6 +4621,17 @@ func initSwarmNetwork() error {
 
 /*** ENDREMOVE ***/
 
+// dispatchClaimSeconds is how long the dispatch of an action is claimed before
+// the app has the request. It outlasts the request and its 30 seconds of
+// connection attempts, but a worker that dies in between must not block the
+// recovery of the execution, which starts after five minutes.
+func dispatchClaimSeconds(requestTimeout time.Duration) int32 {
+	if requestTimeout <= 0 || requestTimeout > 25*time.Minute {
+		return 30 * 60
+	}
+	return max(240, int32(requestTimeout/time.Second)+90)
+}
+
 func sendAppRequest(ctx context.Context, incomingUrl, appName string, port int, action *shuffle.Action, workflowExecution *shuffle.WorkflowExecution, image string, attempts int64) error {
 	parsedRequest := shuffle.OrborusExecutionRequest{
 		Cleanup:               cleanupEnv,
@@ -4697,27 +4752,6 @@ func sendAppRequest(ctx context.Context, incomingUrl, appName string, port int, 
 	randMs := rand.Intn(250)
 	time.Sleep(time.Duration(randMs) * time.Millisecond)
 
-	newExecId := fmt.Sprintf("%s_%s", workflowExecution.ExecutionId, action.ID)
-	if os.Getenv("SHUFFLE_MEMCACHED") != "" {
-		claimed, claimErr := shuffle.ClaimCacheKey(newExecId, 30*60)
-		if claimErr != nil {
-			return fmt.Errorf("claim app dispatch %s: %w", newExecId, claimErr)
-		}
-		if !claimed {
-			log.Printf("[DEBUG] App dispatch for %s is already claimed - returning", newExecId)
-			return nil
-		}
-	} else {
-		_, err = shuffle.GetCache(ctx, newExecId)
-		if err == nil {
-			log.Printf("[DEBUG] Result for %s already found (PRE REQUEST) - returning", newExecId)
-			return nil
-		}
-		if err = shuffle.SetCache(ctx, newExecId, []byte("1"), 30); err != nil {
-			log.Printf("[WARNING] Failed setting cache for action %s: %s", newExecId, err)
-		}
-	}
-
 	client := shuffle.GetExternalClient(streamUrl)
 	customTimeout := os.Getenv("SHUFFLE_APP_REQUEST_TIMEOUT")
 	if len(customTimeout) > 0 {
@@ -4737,6 +4771,29 @@ func sendAppRequest(ctx context.Context, incomingUrl, appName string, port int, 
 		}
 	}
 
+	newExecId := fmt.Sprintf("%s_%s", workflowExecution.ExecutionId, action.ID)
+	claimSeconds := dispatchClaimSeconds(client.Timeout)
+	claimUntil := time.Now().Add(time.Duration(claimSeconds) * time.Second)
+	if os.Getenv("SHUFFLE_MEMCACHED") != "" {
+		claimed, claimErr := shuffle.ClaimCacheKey(newExecId, claimSeconds)
+		if claimErr != nil {
+			return fmt.Errorf("claim app dispatch %s: %w", newExecId, claimErr)
+		}
+		if !claimed {
+			log.Printf("[DEBUG] App dispatch for %s is already claimed - returning", newExecId)
+			return nil
+		}
+	} else {
+		_, err = shuffle.GetCache(ctx, newExecId)
+		if err == nil {
+			log.Printf("[DEBUG] Result for %s already found (PRE REQUEST) - returning", newExecId)
+			return nil
+		}
+		if err = shuffle.SetCache(ctx, newExecId, []byte("1"), 30); err != nil {
+			log.Printf("[WARNING] Failed setting cache for action %s: %s", newExecId, err)
+		}
+	}
+
 	// Content type required
 	req.Header.Set("Content-Type", "application/json")
 
@@ -4753,6 +4810,29 @@ func sendAppRequest(ctx context.Context, incomingUrl, appName string, port int, 
 		newresp, err = client.Do(req)
 	}
 	notConnected := err != nil && errors.As(err, &connectionErr) && connectionErr.Op == "dial"
+	if !notConnected && os.Getenv("SHUFFLE_MEMCACHED") != "" {
+		// The app may have the request now, so the action must not run again soon.
+		cacheErr := shuffle.SetCache(ctx, newExecId, []byte("1"), 30)
+		for attempt := 0; cacheErr != nil && attempt < 5; attempt++ {
+			time.Sleep(time.Second)
+			cacheErr = shuffle.SetCache(ctx, newExecId, []byte("1"), 30)
+		}
+		if cacheErr != nil {
+			// Keep trying while the claim holds: once it expires, a long
+			// running action could be dispatched again.
+			log.Printf("[WARNING][%s] Failed extending the dispatch claim of action %s, retrying until it expires: %s", workflowExecution.ExecutionId, action.ID, cacheErr)
+			go func(executionID, actionID string) {
+				for time.Now().Add(5 * time.Second).Before(claimUntil) {
+					time.Sleep(5 * time.Second)
+					if err := shuffle.SetCache(context.Background(), newExecId, []byte("1"), 30); err == nil {
+						log.Printf("[INFO][%s] Extended the dispatch claim of action %s", executionID, actionID)
+						return
+					}
+				}
+				log.Printf("[ERROR][%s] Could not extend the dispatch claim of action %s before it expired; the action may run again", executionID, actionID)
+			}(workflowExecution.ExecutionId, action.ID)
+		}
+	}
 	if err == nil {
 		defer newresp.Body.Close()
 		if newresp.StatusCode < http.StatusOK || newresp.StatusCode >= http.StatusMultipleChoices {
@@ -5393,6 +5473,41 @@ func checkUnfinished(execRequest shuffle.OrborusExecutionRequest) bool {
 	return exec.Status != "EXECUTING"
 }
 
+// getAcceptedExecution reads an execution from the backend. The worker has
+// already accepted it and nobody else runs it, so a backend that restarts in
+// this moment must not be the end of it.
+func getAcceptedExecution(execRequest shuffle.OrborusExecutionRequest) ([]byte, error) {
+	streamResultUrl := fmt.Sprintf("%s/api/v1/streams/results", baseUrl)
+	data := []byte(fmt.Sprintf(`{"execution_id": "%s", "authorization": "%s"}`, execRequest.ExecutionId, execRequest.Authorization))
+	client := shuffle.GetExternalClient(streamResultUrl)
+
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(1<<attempt) * 250 * time.Millisecond)
+		}
+		newresp, err := client.Post(streamResultUrl, "application/json", bytes.NewReader(data))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, err := io.ReadAll(newresp.Body)
+		newresp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if newresp.StatusCode == http.StatusOK {
+			return body, nil
+		}
+		lastErr = fmt.Errorf("bad statuscode from stream results: %d, %s", newresp.StatusCode, body)
+		if newresp.StatusCode < 500 && newresp.StatusCode != http.StatusTooManyRequests {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
 func processRunExecution(execRequest shuffle.OrborusExecutionRequest) {
 	window.AddEvent(time.Now())
 
@@ -5420,34 +5535,9 @@ func processRunExecution(execRequest shuffle.OrborusExecutionRequest) {
 	}
 
 	var workflowExecution shuffle.WorkflowExecution
-	streamResultUrl := fmt.Sprintf("%s/api/v1/streams/results", baseUrl)
-	req, err := http.NewRequest(
-		"POST",
-		streamResultUrl,
-		bytes.NewBuffer([]byte(fmt.Sprintf(`{"execution_id": "%s", "authorization": "%s"}`, execRequest.ExecutionId, execRequest.Authorization))),
-	)
-
+	body, err := getAcceptedExecution(execRequest)
 	if err != nil {
-		log.Printf("[ERROR][%s] Failed to create stream results request: %s", execRequest.ExecutionId, err)
-		return
-	}
-
-	client := shuffle.GetExternalClient(streamResultUrl)
-	newresp, err := client.Do(req)
-	if err != nil {
-		log.Printf("[ERROR][%s] Failed making stream results request: %s", execRequest.ExecutionId, err)
-		return
-	}
-
-	defer newresp.Body.Close()
-	body, err := ioutil.ReadAll(newresp.Body)
-	if err != nil {
-		log.Printf("[ERROR][%s] Failed reading stream results response body: %s", execRequest.ExecutionId, err)
-		return
-	}
-
-	if newresp.StatusCode != 200 {
-		log.Printf("[ERROR][%s] Bad statuscode from stream results: %d, %s", execRequest.ExecutionId, newresp.StatusCode, string(body))
+		log.Printf("[ERROR][%s] Failed getting the accepted execution: %s", execRequest.ExecutionId, err)
 		return
 	}
 
@@ -5474,7 +5564,14 @@ func processRunExecution(execRequest shuffle.OrborusExecutionRequest) {
 		}()
 	}
 
-	err = setWorkflowExecution(ctx, workflowExecution, true)
+	saved, err := persistWorkerExecution(ctx, workflowExecution)
+	for attempt := 1; err != nil && attempt < 6; attempt++ {
+		time.Sleep(time.Duration(1<<attempt) * 250 * time.Millisecond)
+		saved, err = persistWorkerExecution(ctx, workflowExecution)
+	}
+	if err == nil {
+		err = continueWorkerExecution(ctx, saved, true)
+	}
 	if err != nil {
 		log.Printf("[ERROR][%s] Failed initializing execution saving: %s", workflowExecution.ExecutionId, err)
 		return
@@ -5537,7 +5634,38 @@ func handleRunExecution(resp http.ResponseWriter, request *http.Request) {
 	resp.WriteHeader(http.StatusAccepted)
 	resp.Write([]byte(`{"success": true, "accepted": true}`))
 
-	go processRunExecution(execRequest)
+	executionContinuations.Add()
+	go func() {
+		defer executionContinuations.Done()
+		processRunExecution(execRequest)
+	}()
+}
+
+// drainOnStop finishes accepted work before the worker stops. Its result is
+// closed when the process may exit, within 25 seconds of the signal.
+func drainOnStop(srv *http.Server) <-chan struct{} {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	drained := make(chan struct{})
+	go func() {
+		<-signals
+		log.Printf("[INFO] Stopping: finishing accepted executions")
+
+		// The service still sends requests here until it knows. Apps do not
+		// repeat a result after a refused connection.
+		srv.SetKeepAlivesEnabled(false)
+		time.Sleep(5 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+
+		select {
+		case <-executionContinuations.Idle():
+		case <-time.After(10 * time.Second):
+		}
+		close(drained)
+	}()
+	return drained
 }
 
 func handleDownloadImage(resp http.ResponseWriter, request *http.Request) {
@@ -5706,7 +5834,12 @@ func runWebserver(listener net.Listener) {
 		WriteTimeout:      60 * time.Second,
 	}
 
+	drained := drainOnStop(&srv)
 	err := srv.Serve(listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		<-drained
+		os.Exit(0)
+	}
 	if err != nil {
 		log.Printf("[ERROR] Serve issue in worker: %#v", err)
 	}
