@@ -303,7 +303,7 @@ func call(method, address string, body, answer any) error {
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return fmt.Errorf("%s %s: %d %.300s", method, address, resp.StatusCode, data)
 	}
 	if answer == nil {
@@ -628,6 +628,94 @@ func (c *cluster) sessions(t *testing.T) {
 	}
 }
 
+// apps replaces every app by deleting it and uploading it again, as tools do
+// that keep the version, while others read the app lists all the time.
+func (c *cluster) apps(t *testing.T) {
+	const count, rounds = 12, 5
+	type app struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Version string `json:"app_version"`
+	}
+	upload := func(name string) error {
+		return call("PUT", c.backend+"/api/v1/apps", object{
+			"name": name, "app_version": "1.0.0", "description": "test", "contact_info": object{"name": "test"}, "environment": "Shuffle", "is_valid": true,
+			"actions": []object{{"name": "run", "label": "run", "environment": "Shuffle", "parameters": []object{}}},
+		}, nil)
+	}
+	for i := range count {
+		if err := upload(fmt.Sprintf("app %d", i)); err != nil {
+			t.Fatalf("first upload: %s", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var load sync.WaitGroup
+	for range 12 {
+		load.Go(func() {
+			for ctx.Err() == nil {
+				call("GET", c.backend+"/api/v1/apps", nil, nil)
+			}
+		})
+	}
+	failed := 0
+	for round := range rounds {
+		for i := range count {
+			name := fmt.Sprintf("app %d", i)
+			var list []app
+			if err := call("GET", c.backend+"/api/v1/apps", nil, &list); err != nil {
+				t.Fatal(err)
+			}
+			id := ""
+			for _, a := range list {
+				if a.Name == name {
+					id = a.ID
+				}
+			}
+			// The steps have to work at once: nobody waits for a cache.
+			if err := call("DELETE", c.backend+"/api/v1/apps/"+id, nil, nil); err != nil {
+				failed++
+				t.Logf("round %d, delete %s (%s): %s", round, name, id, err)
+			}
+			if err := upload(name); err != nil {
+				failed++
+				t.Logf("round %d, upload %s: %s", round, name, err)
+			}
+		}
+	}
+	cancel()
+	load.Wait()
+	if failed > 0 {
+		t.Errorf("%d of %d steps failed", failed, count*rounds*2)
+	}
+
+	// The lists leave this app out, an upload replaces all earlier copies.
+	for i := range 3 {
+		id := fmt.Sprintf("subflow-%d", i)
+		if err := call("PUT", c.opensearch+"/workflowapp/_doc/"+id+"?refresh=true", object{"id": id, "name": "Shuffle Subflow", "app_version": "1.0.0", "created": 100 + i, "is_valid": true}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := upload("Shuffle Subflow"); err != nil {
+			t.Errorf("upload Shuffle Subflow: %s", err)
+		}
+	}
+	var copies struct {
+		Hits struct {
+			Hits []struct {
+				ID string `json:"_id"`
+			} `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := call("POST", c.opensearch+"/workflowapp/_search", object{"query": object{"match_phrase": object{"name": "Shuffle Subflow"}}}, &copies); err != nil {
+		t.Fatal(err)
+	}
+	if len(copies.Hits.Hits) != 1 || copies.Hits.Hits[0].ID != "subflow-0" {
+		t.Errorf("Shuffle Subflow: want only subflow-0, got %v", copies.Hits.Hits)
+	}
+}
+
 func TestHighAvailability(t *testing.T) {
 	c := start(t)
 
@@ -647,6 +735,7 @@ func TestHighAvailability(t *testing.T) {
 
 	t.Run("sessions", c.sessions)
 	t.Run("schedules", c.schedules)
+	t.Run("apps", c.apps)
 	nothing := func() {}
 	t.Run("no fault", func(t *testing.T) { c.underLoad(t, expectation{limit: time.Minute}, nothing) })
 	if t.Failed() && os.Getenv("HA_KEEP_GOING") == "" {

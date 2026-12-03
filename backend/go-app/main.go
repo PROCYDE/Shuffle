@@ -2,6 +2,7 @@ package main
 
 import (
 	uuid "github.com/satori/go.uuid"
+	"github.com/shuffle/opensearch-go/v4/opensearchapi"
 	"github.com/shuffle/shuffle-shared"
 	"github.com/shuffle/shuffle-shared/osindex"
 	singul "github.com/shuffle/singul/pkg"
@@ -27,9 +28,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/frikky/kin-openapi/openapi2"
@@ -5201,6 +5204,39 @@ func runInitCloudSetup() {
 	}
 }
 
+// claimFirstStart lets one backend at a time look for the first user and
+// create it with its organization, so that several backends starting on an
+// empty database do not each create their own.
+func claimFirstStart(ctx context.Context) func() {
+	if os.Getenv("SHUFFLE_MEMCACHED") == "" {
+		return func() {}
+	}
+
+	key := "backend-first-start"
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); {
+		claimed, err := shuffle.ClaimCacheKey(key, 60)
+		if err != nil {
+			log.Printf("[WARNING] Failed claiming the first start: %s", err)
+		} else if claimed {
+			return func() {
+				// The next backend searches for the user and must find it.
+				es := shuffle.GetProject().Es
+				if _, err := es.Indices.Refresh(ctx, &opensearchapi.IndicesRefreshReq{Indices: []string{
+					strings.ToLower(shuffle.GetESIndexPrefix("Users")), strings.ToLower(shuffle.GetESIndexPrefix("Organizations")),
+				}}); err != nil {
+					log.Printf("[WARNING] Failed refreshing users and organizations: %s", err)
+				}
+				if err := shuffle.DeleteCache(ctx, key); err != nil {
+					log.Printf("[WARNING] Failed releasing the first start: %s", err)
+				}
+			}
+		}
+		time.Sleep(time.Second)
+	}
+	log.Printf("[WARNING] Continuing without the claim for the first start")
+	return func() {}
+}
+
 func runInitEs(ctx context.Context) {
 	log.Printf("[DEBUG] Starting INIT setup for Elasticsearch/Opensearch")
 
@@ -5319,7 +5355,7 @@ func runInitEs(ctx context.Context) {
 
 	shuffle.InitOpensearchIndexes()
 
-	// FIXME: This should ONLY run on one backend instance. This may cause interference.
+	// Every backend runs the schedules, a claim decides which one takes a turn.
 	schedules, err := shuffle.GetAllSchedules(ctx, "ALL")
 	if err != nil {
 		log.Printf("[WARNING] Failed getting schedules during service init: %s", err)
@@ -5344,7 +5380,22 @@ func runInitEs(ctx context.Context) {
 		}
 	}
 
+	if os.Getenv("SHUFFLE_MEMCACHED") != "" {
+		go func() {
+			for range time.Tick(20 * time.Second) {
+				fallbackOrgID := ""
+				if len(activeOrgs) > 0 {
+					fallbackOrgID = activeOrgs[0].Id
+				}
+				if err := syncSchedules(context.Background(), fallbackOrgID); err != nil {
+					log.Printf("[WARNING] Failed taking over schedules of other backends: %s", err)
+				}
+			}
+		}()
+	}
+
 	parsedApikey := ""
+	releaseFirstStart := claimFirstStart(ctx)
 	users, err := shuffle.GetAllUsers(ctx)
 	if len(users) == 0 {
 		log.Printf("[INFO] Trying to set up user based on environments SHUFFLE_DEFAULT_USERNAME & SHUFFLE_DEFAULT_PASSWORD")
@@ -5367,9 +5418,25 @@ func runInitEs(ctx context.Context) {
 				Name: orgSetupName,
 				Id:   orgId,
 			}
+			// Before the user: a request of the user would otherwise create
+			// another default environment for an organization without one.
+			item := shuffle.Environment{
+				Name:    defaultEnv,
+				Type:    "onprem",
+				OrgId:   orgId,
+				Default: true,
+				Id:      uuid.NewV4().String(),
+			}
+			if err := shuffle.SetEnvironment(ctx, &item); err != nil {
+				log.Printf("[WARNING] Failed setting up new environment")
+			}
+
 			err = createNewUser(username, password, "admin", apikey, tmpOrg)
 			if err != nil {
 				log.Printf("[ERROR] Failed to create default user %s: %s", username, err)
+				if err := shuffle.DeleteKey(ctx, "Environments", item.Id); err != nil {
+					log.Printf("[WARNING] Failed removing the environment of the user: %s", err)
+				}
 			} else {
 				log.Printf("[INFO] Successfully created user %s", username)
 			}
@@ -5389,19 +5456,6 @@ func runInitEs(ctx context.Context) {
 				log.Printf("[ERROR] Failed setting organization when creating original user: %s", err)
 			} else {
 				log.Printf("[DEBUG] Successfully created the default org with id %s!", orgId)
-
-				item := shuffle.Environment{
-					Name:    defaultEnv,
-					Type:    "onprem",
-					OrgId:   orgId,
-					Default: true,
-					Id:      uuid.NewV4().String(),
-				}
-
-				err = shuffle.SetEnvironment(ctx, &item)
-				if err != nil {
-					log.Printf("[WARNING] Failed setting up new environment")
-				}
 			}
 		}
 	} else {
@@ -5413,6 +5467,8 @@ func runInitEs(ctx context.Context) {
 			}
 		}
 	}
+
+	releaseFirstStart()
 
 	log.Printf("[INFO] Starting cloud schedules for orgs if enabled!")
 	type requestStruct struct {
@@ -6904,6 +6960,31 @@ func initHandlers() {
 	http.Handle("/", r)
 }
 
+// serve answers requests until the process is asked to stop. It then keeps
+// answering while the service still sends requests here, and finishes the
+// ones it has.
+func serve(address string) {
+	srv := &http.Server{Addr: address}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	drained := make(chan struct{})
+	go func() {
+		<-signals
+		log.Printf("[INFO] Stopping: finishing open requests")
+		stopping.Store(true)
+		srv.SetKeepAlivesEnabled(false)
+		time.Sleep(5 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+		close(drained)
+	}()
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+	<-drained
+}
+
 // Had to move away from mux, which means Method is fucked up right now.
 func main() {
 	// OpenSearch index management from the command line, e.g. in
@@ -6925,10 +7006,10 @@ func main() {
 	innerPort := os.Getenv("BACKEND_PORT")
 	if innerPort == "" {
 		log.Printf("[DEBUG] Running on %s:5001", hostname)
-		log.Fatal(http.ListenAndServe(":5001", nil))
+		serve(":5001")
 		os.Setenv("BACKEND_PORT", "5001")
 	} else {
 		log.Printf("[DEBUG] Running on %s:%s", hostname, innerPort)
-		log.Fatal(http.ListenAndServe(fmt.Sprintf(":%s", innerPort), nil))
+		serve(fmt.Sprintf(":%s", innerPort))
 	}
 }
