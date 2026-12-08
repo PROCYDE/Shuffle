@@ -6957,6 +6957,11 @@ func initHandlers() {
 	r.HandleFunc("/api/v2/{datastore_category}/{datastore_key}", shuffle.HandleDatastorePostRedirect).Methods("POST", "OPTIONS")
 
 	r.Use(shuffle.RequestMiddleware)
+	// Expose the router to shuffle-shared so the AI agent's internal apps
+	// (Shuffle_Workflows_Builder, shuffle_apps) can run their actions
+	// in-process against the same routes. See getWorkflowBuilderRequest
+	// in shuffle-shared, which is a no-op while this stays unset.
+	shuffle.InternalRouter = r
 	http.Handle("/", r)
 }
 
